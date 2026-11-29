@@ -1,4 +1,12 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import ffmpegStatic from 'ffmpeg-static';
 import { logger } from './logger.ts';
+
+const execFileAsync = promisify(execFile);
 
 export type SocialPlatform = 'tiktok' | 'instagram' | 'youtube' | 'facebook' | 'twitter' | 'pinterest';
 
@@ -14,6 +22,25 @@ export interface SocialDownloadResult {
   title: string;
   author?: string;
   items: DownloadedMediaItem[];
+}
+
+export interface YouTubeTrackMetadata {
+  videoId: string;
+  url: string;
+  title: string;
+  author: string;
+  durationText: string;
+  durationMinutesText: string;
+  durationSeconds: number;
+  thumbnailUrl: string;
+}
+
+export interface YouTubePlayDownloadResult {
+  track: YouTubeTrackMetadata;
+  audioBuffer: Buffer;
+  mimetype: string;
+  filename: string;
+  thumbnailBuffer: Buffer | null;
 }
 
 const MAX_MEDIA_BYTES = 58 * 1024 * 1024; // 58 MB cap prevents OOM crashes & WhatsApp send failures
@@ -1297,6 +1324,483 @@ async function queryDavidCyrilYouTube(
   };
 }
 
+function formatSecondsClock(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(totalSeconds));
+  if (!sec) return 'Live / Unknown';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatDurationMinutesLabel(totalSeconds: number): string {
+  if (!totalSeconds || totalSeconds <= 0) return 'Unknown';
+  const mins = totalSeconds / 60;
+  return `${mins >= 10 ? mins.toFixed(0) : mins.toFixed(1)} min`;
+}
+
+function parseClockDurationSeconds(clockText?: string): number {
+  if (!clockText) return 0;
+  const parts = clockText
+    .trim()
+    .split(':')
+    .map((p) => Number(p.replace(/[^\d]/g, '')));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  return 0;
+}
+
+function collectVideoRenderersFromTree(node: unknown, out: Record<string, unknown>[], depth = 0): void {
+  if (!node || typeof node !== 'object' || depth > 25 || out.length >= 15) return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectVideoRenderersFromTree(item, out, depth + 1);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  if (obj.videoRenderer && typeof obj.videoRenderer === 'object') {
+    out.push(obj.videoRenderer as Record<string, unknown>);
+  }
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object') {
+      collectVideoRenderersFromTree(val, out, depth + 1);
+    }
+  }
+}
+
+function readYtRunsText(field: unknown): string {
+  if (!field || typeof field !== 'object') return '';
+  const obj = field as { simpleText?: string; runs?: Array<{ text?: string }> };
+  if (typeof obj.simpleText === 'string' && obj.simpleText.trim()) return obj.simpleText.trim();
+  if (Array.isArray(obj.runs)) {
+    return obj.runs
+      .map((r) => r.text || '')
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+function mapVideoRendererToTrack(vr: Record<string, unknown>): YouTubeTrackMetadata | null {
+  const videoId = typeof vr.videoId === 'string' ? vr.videoId.trim() : '';
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+
+  const title = readYtRunsText(vr.title) || 'YouTube Audio';
+  const author =
+    readYtRunsText(vr.ownerText) ||
+    readYtRunsText(vr.longBylineText) ||
+    readYtRunsText(vr.shortBylineText) ||
+    'YouTube';
+
+  const lengthLabel = readYtRunsText(vr.lengthText);
+  const durationSeconds = parseClockDurationSeconds(lengthLabel);
+  const durationText = lengthLabel || formatSecondsClock(durationSeconds);
+  const durationMinutesText = formatDurationMinutesLabel(durationSeconds);
+
+  const thumbs =
+    ((vr.thumbnail as { thumbnails?: Array<{ url?: string; width?: number }> } | undefined)?.thumbnails || [])
+      .filter((t) => typeof t.url === 'string' && t.url.startsWith('http'))
+      .sort((a, b) => (b.width || 0) - (a.width || 0));
+
+  const thumbnailUrl = thumbs[0]?.url || `https://i.ytimg.com/vi/${videoId}/hq720.jpg`;
+
+  return {
+    videoId,
+    url: `https://www.youtube.com/watch?v=${videoId}`,
+    title,
+    author,
+    durationText,
+    durationMinutesText,
+    durationSeconds,
+    thumbnailUrl,
+  };
+}
+
+export async function searchYouTubeTrack(queryOrUrl: string): Promise<YouTubeTrackMetadata> {
+  const raw = queryOrUrl.trim();
+  if (!raw) {
+    throw new Error('Provide a song name or YouTube URL to search.');
+  }
+
+  const directId = extractYouTubeId(raw);
+  if (directId) {
+    const watchUrl = `https://www.youtube.com/watch?v=${directId}`;
+    let title = 'YouTube Track';
+    let author = 'YouTube';
+    let durationSeconds = 0;
+
+    try {
+      const oembed = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
+        { signal: AbortSignal.timeout(6000) }
+      );
+      if (oembed.ok) {
+        const meta = (await oembed.json()) as { title?: string; author_name?: string };
+        if (meta.title) title = meta.title;
+        if (meta.author_name) author = meta.author_name;
+      }
+    } catch {
+      // Optional metadata
+    }
+
+    try {
+      const watchHtml = await fetch(watchUrl, {
+        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+        signal: AbortSignal.timeout(8000),
+      }).then((r) => (r.ok ? r.text() : ''));
+      const lenMatch = watchHtml.match(/"lengthSeconds":"(\d+)"/);
+      if (lenMatch?.[1]) durationSeconds = Number(lenMatch[1]) || 0;
+    } catch {
+      // Optional duration
+    }
+
+    return {
+      videoId: directId,
+      url: watchUrl,
+      title,
+      author,
+      durationText: formatSecondsClock(durationSeconds),
+      durationMinutesText: formatDurationMinutesLabel(durationSeconds),
+      durationSeconds,
+      thumbnailUrl: `https://i.ytimg.com/vi/${directId}/hq720.jpg`,
+    };
+  }
+
+  // Primary search: YouTube Innertube WEB search API
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': BROWSER_UA,
+        Origin: 'https://www.youtube.com',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20241126.01.00',
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+        query: raw,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (res.ok) {
+      const json = await res.json();
+      const renderers: Record<string, unknown>[] = [];
+      collectVideoRenderersFromTree(json, renderers);
+      const tracks = renderers
+        .map(mapVideoRendererToTrack)
+        .filter((t): t is YouTubeTrackMetadata => Boolean(t));
+
+      const playable = tracks.find((t) => t.durationSeconds > 0 && t.durationSeconds <= 3600) || tracks[0];
+      if (playable) return playable;
+    }
+  } catch (err) {
+    logger.warn('downloader', `YouTube Innertube search failed: ${(err as Error).message}`);
+  }
+
+  // Secondary search fallback: HTML search page ytInitialData
+  const htmlRes = await fetch(
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(raw)}&hl=en`,
+    {
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+      signal: AbortSignal.timeout(15_000),
+    }
+  );
+  if (!htmlRes.ok) {
+    throw new Error(`YouTube search returned HTTP ${htmlRes.status}`);
+  }
+  const html = await htmlRes.text();
+  const initialMatch =
+    html.match(/var\s+ytInitialData\s*=\s*(\{.+?\});<\/script>/s) ||
+    html.match(/ytInitialData"\s*:\s*(\{.+?\})\s*,\s*"responseContext/s);
+  if (initialMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(initialMatch[1]);
+      const renderers: Record<string, unknown>[] = [];
+      collectVideoRenderersFromTree(parsed, renderers);
+      const tracks = renderers
+        .map(mapVideoRendererToTrack)
+        .filter((t): t is YouTubeTrackMetadata => Boolean(t));
+      const playable = tracks.find((t) => t.durationSeconds > 0 && t.durationSeconds <= 3600) || tracks[0];
+      if (playable) return playable;
+    } catch {
+      // Fall through to videoId regex fallback
+    }
+  }
+
+  const fallbackVidMatch = html.match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+  if (fallbackVidMatch?.[1]) {
+    return searchYouTubeTrack(`https://www.youtube.com/watch?v=${fallbackVidMatch[1]}`);
+  }
+
+  throw new Error(`No YouTube results found for "${raw}".`);
+}
+
+interface TubeApiConfig {
+  apiKey: string;
+  primaryWorkerBase: string;
+  mp3WorkerBase: string;
+  refererHost: string;
+}
+
+const DEFAULT_TUBEAPI_PRIMARY = 'https://royal-forest-deb8.holy-breeze-fec5.workers.dev';
+const DEFAULT_TUBEAPI_MP3 = 'https://hidden-sun-3c87.holy-breeze-fec5.workers.dev';
+
+async function resolveTubeApiConfig(): Promise<TubeApiConfig> {
+  const hdrs = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+    Referer: 'https://tubeapi.org/',
+  };
+  const homeRes = await fetch('https://tubeapi.org/', {
+    headers: hdrs,
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!homeRes.ok) {
+    throw new Error(`TubeAPI returned HTTP ${homeRes.status}`);
+  }
+  const html = await homeRes.text();
+  const keyMatch = html.match(/var\s+apiKey\s*=\s*['"]([^'"]+)['"]/);
+  if (!keyMatch?.[1]) {
+    throw new Error('Could not extract TubeAPI key');
+  }
+
+  let primaryWorkerBase = DEFAULT_TUBEAPI_PRIMARY;
+  let mp3WorkerBase = DEFAULT_TUBEAPI_MP3;
+
+  const jsPath = html.match(/src=["'](\/js\/[^"']*tubeapi\.js[^"']*)["']/i)?.[1];
+  if (jsPath) {
+    try {
+      const jsText = await fetch(`https://tubeapi.org${jsPath}`, {
+        headers: hdrs,
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => (r.ok ? r.text() : ''));
+      const decodedUrls = Array.from(jsText.matchAll(/atob\(\s*["']([^"']+)["']\s*\)/g))
+        .map((m) => {
+          try {
+            return Buffer.from(m[1], 'base64').toString('utf8').trim();
+          } catch {
+            return '';
+          }
+        })
+        .filter((u) => u.startsWith('https://') && u.includes('workers.dev'));
+      for (const workerUrl of decodedUrls) {
+        if (workerUrl.includes('royal-forest') || workerUrl.includes('deb8')) {
+          primaryWorkerBase = workerUrl.replace(/\/+$/, '');
+        } else if (workerUrl.includes('hidden-sun') || workerUrl.includes('3c87')) {
+          mp3WorkerBase = workerUrl.replace(/\/+$/, '');
+        } else if (!decodedUrls.includes(primaryWorkerBase)) {
+          primaryWorkerBase = workerUrl.replace(/\/+$/, '');
+        }
+      }
+    } catch {
+      // Keep default worker endpoints
+    }
+  }
+
+  return {
+    apiKey: keyMatch[1],
+    primaryWorkerBase,
+    mp3WorkerBase,
+    refererHost: 'ytmp3.gl',
+  };
+}
+
+async function queryTubeApiYouTube(
+  videoId: string,
+  audioOnly: boolean
+): Promise<{ buffer: Buffer; mimetype: string; title?: string; durationSeconds?: number }> {
+  const cfg = await resolveTubeApiConfig();
+  const hdrs: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'application/json, text/plain, */*',
+    Origin: 'https://tubeapi.org',
+    Referer: 'https://tubeapi.org/',
+  };
+
+  // Source A (Fast MP3 specialist worker used by TubeAPI fallback)
+  if (audioOnly) {
+    try {
+      interface TubeApiMp3State {
+        status?: string;
+        progress?: number;
+        duration?: number;
+        title?: string;
+        link?: string;
+      }
+      let state: TubeApiMp3State | null = null;
+
+      for (let attempt = 0; attempt < 22; attempt += 1) {
+        const initRes = await fetch(
+          `${cfg.mp3WorkerBase}/?e=i&v=${encodeURIComponent(videoId)}&api_key=${encodeURIComponent(cfg.apiKey)}&_=${Date.now()}`,
+          { headers: hdrs, signal: AbortSignal.timeout(16_000) }
+        );
+        if (!initRes.ok) {
+          throw new Error(`MP3 worker HTTP ${initRes.status}`);
+        }
+        state = (await initRes.json()) as TubeApiMp3State | null;
+        if (state?.status === 'ok' && state.link) {
+          break;
+        }
+        if (state?.status === 'fail') {
+          throw new Error('MP3 worker reported fail');
+        }
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+
+      if (state?.status === 'ok' && state.link) {
+        const proxyDownloadUrl = `${cfg.mp3WorkerBase}/?e=d&u=${encodeURIComponent(
+          Buffer.from(state.link).toString('base64')
+        )}&r=${encodeURIComponent(cfg.refererHost)}&api_key=${encodeURIComponent(cfg.apiKey)}&_=${Date.now()}`;
+
+        try {
+          const { buffer } = await fetchBufferWithLimit(proxyDownloadUrl, hdrs);
+          return {
+            buffer,
+            mimetype: 'audio/mpeg',
+            title: state.title || undefined,
+            durationSeconds: state.duration ? Math.round(state.duration) : undefined,
+          };
+        } catch {
+          const { buffer } = await fetchBufferWithLimit(state.link, hdrs);
+          return {
+            buffer,
+            mimetype: 'audio/mpeg',
+            title: state.title || undefined,
+            durationSeconds: state.duration ? Math.round(state.duration) : undefined,
+          };
+        }
+      }
+    } catch (err) {
+      logger.warn('downloader', `TubeAPI MP3 worker fallback to primary: ${(err as Error).message}`);
+    }
+  }
+
+  // Source B (Primary MP3/MP4 TubeAPI worker)
+  const format = audioOnly ? 'mp3' : 'mp4';
+  const initRes = await fetch(
+    `${cfg.primaryWorkerBase}/?v=${encodeURIComponent(videoId)}&f=${format}&e=i&api_key=${encodeURIComponent(cfg.apiKey)}&_=${Date.now()}`,
+    { headers: hdrs, signal: AbortSignal.timeout(18_000) }
+  );
+  if (!initRes.ok) {
+    throw new Error(`TubeAPI primary HTTP ${initRes.status}`);
+  }
+  const initData = (await initRes.json()) as {
+    statusUrl?: string;
+    title?: string;
+    duration?: number;
+  };
+  if (!initData.statusUrl) {
+    throw new Error('TubeAPI did not return a status URL');
+  }
+
+  let title = initData.title || undefined;
+  const durationSeconds = initData.duration ? Math.round(initData.duration) : undefined;
+  let downloadUrl: string | undefined;
+
+  for (let attempt = 0; attempt < 26; attempt += 1) {
+    await new Promise((r) => setTimeout(r, attempt === 0 ? 1500 : 3500));
+    const pollRes = await fetch(
+      `${cfg.primaryWorkerBase}/?u=${encodeURIComponent(
+        Buffer.from(initData.statusUrl).toString('base64')
+      )}&e=p&api_key=${encodeURIComponent(cfg.apiKey)}&_=${Date.now()}`,
+      { headers: hdrs, signal: AbortSignal.timeout(16_000) }
+    );
+    if (!pollRes.ok) {
+      throw new Error(`TubeAPI status poll HTTP ${pollRes.status}`);
+    }
+    const prog = (await pollRes.json()) as {
+      status?: string;
+      downloadUrl?: string;
+      title?: string;
+    };
+    if (prog.title) title = prog.title;
+    if (prog.status === 'completed' && prog.downloadUrl) {
+      downloadUrl = prog.downloadUrl;
+      break;
+    }
+    if (prog.status && prog.status !== 'pending') {
+      throw new Error(`TubeAPI status: ${prog.status}`);
+    }
+  }
+
+  if (!downloadUrl) {
+    throw new Error('TubeAPI conversion timed out');
+  }
+
+  const finalProxyUrl = `${cfg.primaryWorkerBase}/?u=${encodeURIComponent(
+    Buffer.from(downloadUrl).toString('base64')
+  )}&e=d&r=${encodeURIComponent(cfg.refererHost)}&api_key=${encodeURIComponent(cfg.apiKey)}&_=${Date.now()}`;
+
+  const { buffer, contentType } = await fetchBufferWithLimit(finalProxyUrl, hdrs);
+  return {
+    buffer,
+    mimetype: audioOnly ? 'audio/mpeg' : contentType.startsWith('video/') ? contentType : 'video/mp4',
+    title,
+    durationSeconds,
+  };
+}
+
+function resolveFfmpegBinPath(): string {
+  if (typeof ffmpegStatic === 'string' && ffmpegStatic && fs.existsSync(ffmpegStatic)) {
+    return ffmpegStatic;
+  }
+  return 'ffmpeg';
+}
+
+async function convertAudioBufferToMp3(inputBuffer: Buffer, inputExt = 'm4a'): Promise<Buffer> {
+  const safeExt = /^[a-z0-9]{2,5}$/i.test(inputExt) ? inputExt.toLowerCase() : 'm4a';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fadi-play-'));
+  const inFile = path.join(tmpDir, `input.${safeExt}`);
+  const outFile = path.join(tmpDir, 'output.mp3');
+  try {
+    fs.writeFileSync(inFile, inputBuffer);
+    await execFileAsync(
+      resolveFfmpegBinPath(),
+      ['-y', '-i', inFile, '-vn', '-codec:a', 'libmp3lame', '-b:a', '128k', outFile],
+      { timeout: 60_000 }
+    );
+    if (fs.existsSync(outFile)) {
+      const mp3Buf = fs.readFileSync(outFile);
+      if (mp3Buf.length > 1024) return mp3Buf;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  return inputBuffer;
+}
+
+export async function fetchYouTubeThumbnailBuffer(track: YouTubeTrackMetadata): Promise<Buffer | null> {
+  const candidates = [
+    track.thumbnailUrl,
+    `https://i.ytimg.com/vi/${track.videoId}/hq720.jpg`,
+    `https://i.ytimg.com/vi/${track.videoId}/hqdefault.jpg`,
+  ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+
+  for (const thumbUrl of candidates) {
+    try {
+      const { buffer, contentType } = await fetchBufferWithLimit(thumbUrl, undefined, 5 * 1024 * 1024);
+      if (contentType.startsWith('image/') && buffer.length > 512) {
+        return buffer;
+      }
+    } catch {
+      // Try lower resolution thumbnail fallback
+    }
+  }
+  return null;
+}
+
 async function downloadYouTube(url: string, audioOnly: boolean): Promise<SocialDownloadResult> {
   let title = 'YouTube Media';
   let author: string | undefined;
@@ -1381,6 +1885,16 @@ async function downloadYouTube(url: string, audioOnly: boolean): Promise<SocialD
           const rangedUrl = withFullYouTubeRange(fmt.url, fmt.contentLength);
           const { buffer, contentType } = await fetchBufferWithLimit(rangedUrl, cdnHeaders);
           const isWebm = contentType.includes('webm') || fmt.mimeType?.includes('webm');
+          let finalBuffer = buffer;
+          let finalMime = isWebm ? 'audio/webm' : 'audio/mp4';
+          let finalExt = isWebm ? 'webm' : 'm4a';
+          try {
+            finalBuffer = await convertAudioBufferToMp3(buffer, finalExt);
+            finalMime = 'audio/mpeg';
+            finalExt = 'mp3';
+          } catch {
+            // Keep original audio stream if ffmpeg conversion fails
+          }
           return {
             platform: 'youtube',
             title,
@@ -1388,9 +1902,9 @@ async function downloadYouTube(url: string, audioOnly: boolean): Promise<SocialD
             items: [
               {
                 kind: 'audio',
-                buffer,
-                mimetype: isWebm ? 'audio/webm' : 'audio/mp4',
-                filename: `${title}.${isWebm ? 'webm' : 'm4a'}`,
+                buffer: finalBuffer,
+                mimetype: finalMime,
+                filename: `${title}.${finalExt}`,
               },
             ],
           };
@@ -1428,7 +1942,29 @@ async function downloadYouTube(url: string, audioOnly: boolean): Promise<SocialD
     errors.push(`Innertube: ${(err as Error).message}`);
   }
 
-  // Tier 3: Proxied MP4/MP3 converter (works for Shorts & standard videos on cloud/datacenter IPs)
+  // Tier 3: TubeAPI dual-worker MP3/MP4 converter (reliable on datacenter & Railway IPs)
+  try {
+    const tube = await queryTubeApiYouTube(videoId, audioOnly);
+    return {
+      platform: 'youtube',
+      title: tube.title || title,
+      author,
+      items: [
+        {
+          kind: audioOnly ? 'audio' : 'video',
+          buffer: tube.buffer,
+          mimetype: tube.mimetype,
+          filename: `${tube.title || title}.${audioOnly ? 'mp3' : 'mp4'}`,
+        },
+      ],
+    };
+  } catch (err) {
+    const msg = (err as Error).message;
+    errors.push(`TubeAPI: ${msg}`);
+    logger.warn('downloader', `YouTube TubeAPI tier failed for ${videoId}: ${msg}`);
+  }
+
+  // Tier 4: Gammacloud proxied MP4/MP3 converter
   try {
     const gamma = await queryGammacloudYouTube(videoId, audioOnly);
     return {
@@ -1450,7 +1986,7 @@ async function downloadYouTube(url: string, audioOnly: boolean): Promise<SocialD
     logger.warn('downloader', `YouTube converter tier failed for ${videoId}: ${msg}`);
   }
 
-  // Tier 4: Backup REST extractor (verifies stream is actually downloadable before succeeding)
+  // Tier 5: Backup REST extractor
   try {
     const dc = await queryDavidCyrilYouTube(videoId, audioOnly);
     return {
@@ -1471,6 +2007,42 @@ async function downloadYouTube(url: string, audioOnly: boolean): Promise<SocialD
   }
 
   throw new Error(errors[errors.length - 1] || 'Could not download YouTube video or audio.');
+}
+
+export async function downloadYouTubePlayAudio(queryOrUrl: string): Promise<YouTubePlayDownloadResult> {
+  const quota = checkPlatformDownloadQuota('youtube');
+  if (!quota.allowed) {
+    throw new Error(`Rate limit active for music downloads. Wait ${quota.waitSec}s and try again.`);
+  }
+
+  const track = await searchYouTubeTrack(queryOrUrl);
+  const [downloadRes, thumbnailBuffer] = await Promise.all([
+    downloadYouTube(track.url, true),
+    fetchYouTubeThumbnailBuffer(track),
+  ]);
+
+  const audioItem = downloadRes.items.find((i) => i.kind === 'audio');
+  if (!audioItem?.buffer?.length) {
+    throw new Error('Could not extract MP3 audio stream for this track.');
+  }
+
+  const safeBaseName = (downloadRes.title || track.title || 'audio')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+
+  return {
+    track: {
+      ...track,
+      title: downloadRes.title && downloadRes.title !== 'YouTube Media' ? downloadRes.title : track.title,
+      author: downloadRes.author || track.author,
+    },
+    audioBuffer: audioItem.buffer,
+    mimetype: audioItem.mimetype || 'audio/mpeg',
+    filename: `${safeBaseName || track.videoId}.mp3`,
+    thumbnailBuffer,
+  };
 }
 
 // ============================================================================

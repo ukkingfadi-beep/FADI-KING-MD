@@ -176,7 +176,7 @@ const MENU_SECTIONS: MenuSectionSpec[] = [
     id: 'downloaders',
     categories: ['media'],
     banner: '┌──「 📥 DOWNLOADERS 📥 」',
-    commands: ['yt', 'fb', 'twitter', 'pinterest', 'tiktok', 'ig'],
+    commands: ['play', 'yt', 'fb', 'twitter', 'pinterest', 'tiktok', 'ig'],
   },
   {
     id: 'owner',
@@ -315,6 +315,7 @@ const commandEmojiMap: Record<string, string> = {
   poetry: '🖋️',
   bio: '✨',
   cricket: '🏏',
+  play: '🎵',
   yt: '▶️',
   fb: '📘',
   twitter: '🐦',

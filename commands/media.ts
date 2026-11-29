@@ -65,7 +65,9 @@ import {
 } from '../utils/geminiService.ts';
 import {
   downloadSocialMedia,
+  downloadYouTubePlayAudio,
   extractFirstValidUrl,
+  searchYouTubeTrack,
   type SocialPlatform,
 } from '../utils/socialDownloader.ts';
 import { vipStore } from '../utils/vipStore.ts';
@@ -2872,8 +2874,119 @@ async function runSocialDownloaderCommand(
   }
 }
 
+async function runPlayAudioCommand(ctx: CommandContext): Promise<string> {
+  const quotedMsgText = ctx.msg ? extractBodyText(extractQuotedMessage(ctx.msg) || undefined) : '';
+  const query = (ctx.text || quotedMsgText || '').trim();
+  if (!query) {
+    const msg =
+      `Provide a song name, naat, or YouTube link to play.\n` +
+      `Usage: \`${ctx.prefix}${ctx.commandName} phir bula muj ko madina\``;
+    await ctx.reply(msg);
+    return msg;
+  }
+
+  const cfg = loadConfig();
+  const botName = (cfg.botName || 'FADI KING MD').trim();
+  const portalUrl = (cfg.botPortalUrl || 'https://fadi-king-md-production-29665dad.up.railway.app').trim();
+
+  if (!ctx.sock || ctx.isSimulated) {
+    try {
+      const track = await searchYouTubeTrack(query);
+      const preview = [
+        `🔎 *Found Track for "${query}":*`,
+        `🎵 *${track.title}*`,
+        `⏱️ Duration: ${track.durationMinutesText} (${track.durationText})`,
+        `👤 Channel: ${track.author}`,
+        `🔗 ${track.url}`,
+      ].join('\n');
+      await ctx.reply(preview);
+      return preview;
+    } catch (err) {
+      const msg = `Search failed: ${(err as Error).message}`;
+      await ctx.reply(msg);
+      return msg;
+    }
+  }
+
+  if (ctx.msg?.key) {
+    await ctx.sock.sendMessage(ctx.chatId, { react: { text: '🔎', key: ctx.msg.key } }).catch(() => {});
+  }
+  await ctx.reply(`🔎 *Searching for "${query}"...*`);
+
+  try {
+    const result = await downloadYouTubePlayAudio(query);
+    const { track } = result;
+    const durationDisplay =
+      track.durationMinutesText && track.durationMinutesText !== 'Unknown'
+        ? `${track.durationMinutesText} (${track.durationText})`
+        : track.durationText || 'Audio';
+
+    const cardCaption = [
+      `╔═══════ ✦ ═══════╗`,
+      `  ❄️🌹 *${botName}* 🌹❄️`,
+      `╚═══════ ✦ ═══════╝`,
+      ``,
+      `🎵 *${track.title}*`,
+      ``,
+      `⏱️ *Duration:* ${durationDisplay}`,
+      track.author ? `👤 *Channel:* ${track.author}` : '',
+      ``,
+      `┃ 🌐 ${portalUrl}`,
+      `┃ *POWERED BY ${botName.toUpperCase()}* 🤖`,
+    ]
+      .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+      .join('\n');
+
+    if (result.thumbnailBuffer) {
+      await ctx.sock.sendMessage(
+        ctx.chatId,
+        {
+          image: result.thumbnailBuffer,
+          caption: cardCaption,
+        },
+        { quoted: ctx.msg ?? undefined }
+      );
+    } else {
+      await ctx.reply(cardCaption);
+    }
+
+    await ctx.sock.sendMessage(
+      ctx.chatId,
+      {
+        audio: result.audioBuffer,
+        mimetype: result.mimetype || 'audio/mpeg',
+        ptt: false,
+        fileName: result.filename,
+      },
+      { quoted: ctx.msg ?? undefined }
+    );
+
+    if (ctx.msg?.key) {
+      await ctx.sock.sendMessage(ctx.chatId, { react: { text: '🎵', key: ctx.msg.key } }).catch(() => {});
+    }
+
+    return `Sent MP3 audio for "${track.title}" (${(result.audioBuffer.length / (1024 * 1024)).toFixed(1)} MB).`;
+  } catch (err) {
+    if (ctx.msg?.key) {
+      await ctx.sock.sendMessage(ctx.chatId, { react: { text: '❌', key: ctx.msg.key } }).catch(() => {});
+    }
+    const msg = `❌ Audio search/download failed: ${(err as Error).message}`;
+    await ctx.reply(msg);
+    return msg;
+  }
+}
+
 function createSocialDownloaderCommands(): BotCommand[] {
   return [
+    {
+      name: 'play',
+      aliases: ['song', 'music', 'mp3', 'ytplay'],
+      category: 'media',
+      description: 'Kisi bhi song, naat, ya video ka naam search karke thumbnail aur MP3 audio download kare',
+      usage: 'play <song / search query or YouTube link>',
+      cooldownSeconds: 5,
+      execute: async (ctx) => runPlayAudioCommand(ctx),
+    },
     {
       name: 'tiktok',
       aliases: ['tt', 'tiktokdl', 'ttdl'],
