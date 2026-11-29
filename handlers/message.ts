@@ -741,12 +741,16 @@ export async function handleIncomingMessage(
 
     logger.cmd('messageHandler', `${matchedPrefix}${command.name} from +${senderNumber}`);
     try {
-      const explicitDelayMs = Math.min(Math.max(0, cmdTiming.delaySeconds), 60) * 1000;
+      const isZeroDelayCmd =
+        command.name === 'kickall' ||
+        command.name === 'multimsg' ||
+        command.name === 'multimessage';
+      const explicitDelayMs =
+        command.name === 'kickall'
+          ? 0
+          : Math.min(Math.max(0, cmdTiming.delaySeconds), 60) * 1000;
       const humanPaceMs =
-        command.name !== 'multimsg' &&
-        command.name !== 'multimessage' &&
-        cfg.humanDelayEnabled &&
-        cfg.humanDelayMaxMs > 0
+        !isZeroDelayCmd && cfg.humanDelayEnabled && cfg.humanDelayMaxMs > 0
           ? getRandomDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs)
           : 0;
       const waitMs = Math.max(explicitDelayMs, humanPaceMs);

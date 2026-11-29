@@ -858,7 +858,14 @@ async function processSocketUpsertMessages(
       cacheMessage(msg);
       void precacheViewOnceMedia(sock, msg);
       void recordSocketMessageToLiveStore(sock, sessionKey, msg);
-      if (type === 'notify') {
+      const unwrappedAudio = msg.message ? unwrapMessage(msg.message) : null;
+      const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
+      const isRecentFromMeVoiceNote =
+        type === 'append' &&
+        Boolean(msg.key?.fromMe) &&
+        Boolean(unwrappedAudio?.audioMessage) &&
+        Date.now() - msgTsMs <= 30_000;
+      if (type === 'notify' || isRecentFromMeVoiceNote) {
         void handleIncomingMessage(sock, msg, getCachedMessage);
       }
     } catch (err) {

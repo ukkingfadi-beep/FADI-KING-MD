@@ -1,16 +1,28 @@
 import { GoogleGenAI } from '@google/genai';
+import { vipStore } from './vipStore.ts';
 
-function resolveGeminiApiKey(): string {
-  const key = (process.env.GEMINI_API_KEY || '').trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') {
+function readRawGeminiKey(): string {
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (envKey && envKey !== 'MY_GEMINI_API_KEY') {
+    return envKey;
+  }
+  const dbKey = (vipStore.getRuntimeApiKeys().geminiApiKey || '').trim();
+  if (dbKey && dbKey !== 'MY_GEMINI_API_KEY') {
+    return dbKey;
+  }
+  return '';
+}
+
+export function resolveGeminiApiKey(): string {
+  const key = readRawGeminiKey();
+  if (!key) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
   return key;
 }
 
 export function isGeminiConfigured(): boolean {
-  const key = (process.env.GEMINI_API_KEY || '').trim();
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+  return Boolean(readRawGeminiKey());
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -35,19 +47,27 @@ export async function generateAiChatReply(
     throw new Error('Empty message for AI reply.');
   }
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: `User (${senderName}): ${prompt}` }],
+  const callModel = async (model: string) =>
+    ai.models.generateContent({
+      model,
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: `User (${senderName}): ${prompt}` }],
+        },
+      ],
+      config: {
+        systemInstruction:
+          'You are a helpful, polite WhatsApp assistant. Reply concisely and naturally in the same language as the user (English, Urdu, or Roman Urdu). Keep replies short and clear for WhatsApp chat.',
       },
-    ],
-    config: {
-      systemInstruction:
-        'You are a helpful, polite WhatsApp assistant. Reply concisely and naturally in the same language as the user (English, Urdu, or Roman Urdu). Keep replies short and clear for WhatsApp chat.',
-    },
-  });
+    });
+
+  let response;
+  try {
+    response = await callModel('gemini-4-hydrogen');
+  } catch {
+    response = await callModel('gemini-2.5-flash');
+  }
 
   const text = (response.text || '').trim();
   if (!text) {
@@ -98,11 +118,21 @@ export async function synthesizePakistaniFemaleTts(rawText: string): Promise<Buf
 
 async function runGeminiTextTask(systemInstruction: string, prompt: string): Promise<string> {
   const ai = getGeminiClient();
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: [{ role: 'user', parts: [{ text: prompt.slice(0, 12_000) }] }],
-    config: { systemInstruction },
-  });
+  const cleanPrompt = prompt.slice(0, 12_000);
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: [{ role: 'user', parts: [{ text: cleanPrompt }] }],
+      config: { systemInstruction },
+    });
+  } catch {
+    response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: [{ role: 'user', parts: [{ text: cleanPrompt }] }],
+      config: { systemInstruction },
+    });
+  }
   const text = (response.text || '').trim();
   if (!text) {
     throw new Error('AI model returned an empty response.');
@@ -189,15 +219,28 @@ export async function generatePlayfulRoast(targetName: string): Promise<string> 
     avoidSnippet,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    config: {
-      temperature: 1.15,
-      systemInstruction:
-        'You are a quick-witted WhatsApp group comedian fluent in Roman Urdu and English. Deliver sharp, relatable, clean, non-abusive playful roasts tailored to the assigned angle. Never use slurs, hate speech, profanity, or repeat generic clichés. Output ONLY the roast text without quotes or intro.',
-    },
-  });
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      config: {
+        temperature: 1.15,
+        systemInstruction:
+          'You are a quick-witted WhatsApp group comedian fluent in Roman Urdu and English. Deliver sharp, relatable, clean, non-abusive playful roasts tailored to the assigned angle. Never use slurs, hate speech, profanity, or repeat generic clichés. Output ONLY the roast text without quotes or intro.',
+      },
+    });
+  } catch {
+    response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      config: {
+        temperature: 1.15,
+        systemInstruction:
+          'You are a quick-witted WhatsApp group comedian fluent in Roman Urdu and English. Deliver sharp, relatable, clean, non-abusive playful roasts tailored to the assigned angle. Never use slurs, hate speech, profanity, or repeat generic clichés. Output ONLY the roast text without quotes or intro.',
+      },
+    });
+  }
 
   const text = (response.text || '').trim();
   if (!text) {

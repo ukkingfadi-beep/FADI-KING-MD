@@ -148,6 +148,12 @@ export interface VoiceChangerConfig {
   triggerKeyword: string;
 }
 
+export interface RuntimeApiKeysConfig {
+  elevenLabsApiKey?: string;
+  geminiApiKey?: string;
+  updatedAt?: string;
+}
+
 let vipsCache: VipUser[] | null = null;
 let pairedUsersCache: PairedUserEntry[] | null = null;
 let groupsCache: Record<string, GroupConfig> | null = null;
@@ -158,6 +164,7 @@ let protectedPostsCache: Record<string, ProtectedPostEntry> | null = null;
 let afkUsersCache: Record<string, AfkUserEntry> | null = null;
 let commandTimingsCache: Record<string, CommandTimingRule> | null = null;
 let voiceChangerCache: VoiceChangerConfig | null = null;
+let runtimeApiKeysCache: RuntimeApiKeysConfig | null = null;
 
 registerDbHydrationHook(() => {
   vipsCache = null;
@@ -170,6 +177,7 @@ registerDbHydrationHook(() => {
   afkUsersCache = null;
   commandTimingsCache = null;
   voiceChangerCache = null;
+  runtimeApiKeysCache = null;
 });
 
 function readStoreKey<T>(key: string, legacyPath: string, fallback: T): T {
@@ -1248,16 +1256,31 @@ export const vipStore = {
     chatId: string,
     patch: { enabled: boolean; preset?: string; enabledBy?: string }
   ): VoiceChangerConfig {
+    return this.setVoiceChangerChats([chatId], patch);
+  },
+
+  setVoiceChangerChats(
+    chatIds: string[],
+    patch: { enabled: boolean; preset?: string; enabledBy?: string }
+  ): VoiceChangerConfig {
     const current = this.getVoiceChangerConfig();
-    const key = normalizeBareJid(chatId) || chatId.trim();
     const nextChats = { ...current.enabledChats };
-    if (key) {
+    const cleanKeys = Array.from(
+      new Set(
+        chatIds
+          .map((id) => normalizeBareJid(id) || String(id || '').trim())
+          .filter(Boolean)
+      )
+    );
+    for (const key of cleanKeys) {
       if (!patch.enabled) {
         delete nextChats[key];
       } else {
         nextChats[key] = {
           enabled: true,
-          preset: patch.preset?.trim() ? patch.preset.trim().toLowerCase() : current.enabledChats[key]?.preset,
+          preset: patch.preset?.trim()
+            ? patch.preset.trim().toLowerCase()
+            : current.enabledChats[key]?.preset,
           enabledBy: patch.enabledBy || current.enabledChats[key]?.enabledBy,
           updatedAt: new Date().toISOString(),
         };
@@ -1298,5 +1321,57 @@ export const vipStore = {
       effectivePreset: matchedSetting?.preset || cfg.defaultPreset || 'aria',
       triggerKeyword: cfg.triggerKeyword || 'voicechg',
     };
+  },
+
+  getRuntimeApiKeys(): RuntimeApiKeysConfig {
+    if (!runtimeApiKeysCache) {
+      const stored = dbGetSync<RuntimeApiKeysConfig>('api_keys');
+      runtimeApiKeysCache = {
+        elevenLabsApiKey:
+          typeof stored?.elevenLabsApiKey === 'string' && stored.elevenLabsApiKey.trim()
+            ? stored.elevenLabsApiKey.trim()
+            : undefined,
+        geminiApiKey:
+          typeof stored?.geminiApiKey === 'string' && stored.geminiApiKey.trim()
+            ? stored.geminiApiKey.trim()
+            : undefined,
+        updatedAt: typeof stored?.updatedAt === 'string' ? stored.updatedAt : undefined,
+      };
+    }
+    return { ...runtimeApiKeysCache };
+  },
+
+  setRuntimeApiKeys(patch: {
+    elevenLabsApiKey?: string | null;
+    geminiApiKey?: string | null;
+  }): RuntimeApiKeysConfig {
+    const current = this.getRuntimeApiKeys();
+    const next: RuntimeApiKeysConfig = {
+      ...current,
+      updatedAt: new Date().toISOString(),
+    };
+    if (patch.elevenLabsApiKey !== undefined) {
+      const cleanEl = String(patch.elevenLabsApiKey || '').trim();
+      if (cleanEl) {
+        next.elevenLabsApiKey = cleanEl;
+        process.env.ELEVENLABS_API_KEY = cleanEl;
+      } else {
+        delete next.elevenLabsApiKey;
+        delete process.env.ELEVENLABS_API_KEY;
+      }
+    }
+    if (patch.geminiApiKey !== undefined) {
+      const cleanGem = String(patch.geminiApiKey || '').trim();
+      if (cleanGem) {
+        next.geminiApiKey = cleanGem;
+        process.env.GEMINI_API_KEY = cleanGem;
+      } else {
+        delete next.geminiApiKey;
+        delete process.env.GEMINI_API_KEY;
+      }
+    }
+    runtimeApiKeysCache = next;
+    dbSetSync('api_keys', next);
+    return { ...next };
   },
 };

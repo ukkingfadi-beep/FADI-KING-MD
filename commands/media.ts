@@ -62,6 +62,7 @@ import {
   generatePlayfulRoast,
   generatePoetryReply,
   isGeminiConfigured,
+  resolveGeminiApiKey,
 } from '../utils/geminiService.ts';
 import {
   downloadSocialMedia,
@@ -76,8 +77,11 @@ import {
   convertVoiceNoteToFemaleVoice,
   FEMALE_VOICE_PRESETS,
   getVoiceConversionProviderSummary,
+  isElevenLabsConfigured,
   markBotGeneratedVoiceMsgId,
   markVoiceChgSourceReplyHandled,
+  maskApiKeyPreview,
+  resolveElevenLabsApiKey,
   resolveFemalePreset,
 } from '../utils/voiceChanger.ts';
 import type { BotCommand, CommandContext } from './types.ts';
@@ -2255,6 +2259,112 @@ export const mediaCommands: BotCommand[] = [
         ctx.msg?.key?.remoteJidAlt || '',
       ]);
 
+      const expandVoiceChgChatJids = async (): Promise<string[]> => {
+        const jids = new Set<string>();
+        const addJid = (raw?: string | null) => {
+          const val = String(raw || '').trim();
+          if (!val) return;
+          jids.add(normalizeBareJid(val) || val);
+          jids.add(val);
+        };
+        addJid(ctx.chatId);
+        addJid(ctx.msg?.key?.remoteJidAlt);
+        if (!ctx.isGroup && ctx.sock?.signalRepository?.lidMapping) {
+          try {
+            const bare = normalizeBareJid(ctx.chatId);
+            if (isLidUser(bare) && ctx.sock.signalRepository.lidMapping.getPNForLID) {
+              addJid(await ctx.sock.signalRepository.lidMapping.getPNForLID(bare));
+            } else if (
+              bare.endsWith('@s.whatsapp.net') &&
+              ctx.sock.signalRepository.lidMapping.getLIDForPN
+            ) {
+              addJid(await ctx.sock.signalRepository.lidMapping.getLIDForPN(bare));
+            }
+          } catch {
+            // Ignore LID/PN lookup miss
+          }
+        }
+        return Array.from(jids).filter(Boolean);
+      };
+
+      const handleRuntimeApiKeyCommand = async (rawTokens: string[]): Promise<string> => {
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can view or update API keys.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        const tokens = rawTokens.map((t) => t.trim()).filter(Boolean);
+        const firstTok = (tokens[0] || '').toLowerCase();
+
+        if (tokens.length === 0 || firstTok === 'status' || firstTok === 'info') {
+          const elPreview = isElevenLabsConfigured() ? maskApiKeyPreview(resolveElevenLabsApiKey()) : 'Not Set';
+          let gemPreview = 'Not Set';
+          if (isGeminiConfigured()) {
+            try {
+              gemPreview = maskApiKeyPreview(resolveGeminiApiKey());
+            } catch {
+              gemPreview = 'Configured';
+            }
+          }
+          const msg = [
+            `🔑 *AI Voice & Bot API Keys*`,
+            `• ElevenLabs Key: \`${elPreview}\``,
+            `• Gemini Key: \`${gemPreview}\``,
+            `• Voice Engine: ${getVoiceConversionProviderSummary()}`,
+            ``,
+            `Update keys: \`${ctx.prefix}voicechg setkey <ELEVENLABS_OR_GEMINI_KEY> [SECOND_KEY]\``,
+          ].join('\n');
+          await ctx.reply(msg);
+          return msg;
+        }
+
+        if (firstTok === 'clear' || firstTok === 'reset') {
+          vipStore.setRuntimeApiKeys({ elevenLabsApiKey: null, geminiApiKey: null });
+          const msg = `🔑 Cleared DB-saved API keys.\n• Active Engine: ${getVoiceConversionProviderSummary()}`;
+          await ctx.reply(msg);
+          return msg;
+        }
+
+        const patch: { elevenLabsApiKey?: string; geminiApiKey?: string } = {};
+        const unknown: string[] = [];
+        for (const tok of tokens) {
+          if (tok.startsWith('sk_') && tok.length >= 20) {
+            patch.elevenLabsApiKey = tok;
+          } else if ((tok.startsWith('AQ.') || tok.startsWith('AIza')) && tok.length >= 20) {
+            patch.geminiApiKey = tok;
+          } else {
+            unknown.push(tok.slice(0, 8));
+          }
+        }
+
+        if (!patch.elevenLabsApiKey && !patch.geminiApiKey) {
+          const msg = [
+            `❌ Unrecognized API key format.`,
+            `• ElevenLabs keys start with \`sk_...\``,
+            `• Gemini keys start with \`AQ....\` or \`AIza...\``,
+            `Usage: \`${ctx.prefix}voicechg setkey <key1> [key2]\``,
+          ].join('\n');
+          await ctx.reply(msg);
+          return msg;
+        }
+
+        vipStore.setRuntimeApiKeys(patch);
+        const updatedLines: string[] = [`✅ *API Key(s) Saved Securely on Server*`];
+        if (patch.elevenLabsApiKey) {
+          updatedLines.push(`• ElevenLabs: \`${maskApiKeyPreview(patch.elevenLabsApiKey)}\``);
+        }
+        if (patch.geminiApiKey) {
+          updatedLines.push(`• Gemini AI: \`${maskApiKeyPreview(patch.geminiApiKey)}\``);
+        }
+        if (unknown.length > 0) {
+          updatedLines.push(`• Ignored unrecognized token(s): ${unknown.length}`);
+        }
+        updatedLines.push(`• Active Engine: ${getVoiceConversionProviderSummary()}`);
+        const msg = updatedLines.join('\n');
+        await ctx.reply(msg);
+        return msg;
+      };
+
       const buildStatusMessage = (): string => {
         const activePreset = resolveFemalePreset(chatStatus.effectivePreset).preset;
         const enabledChatCount = Object.values(vcCfg.enabledChats).filter((c) => c.enabled).length;
@@ -2274,6 +2384,7 @@ export const mediaCommands: BotCommand[] = [
           `• \`${ctx.prefix}voicechg next\` [preset] — Convert your very next outgoing voice note`,
           `• \`${ctx.prefix}voicechg global on/off\` — Auto-convert outgoing voice notes in ALL chats`,
           `• \`${ctx.prefix}voicechg preset\` — List & select female voice models`,
+          `• \`${ctx.prefix}voicechg setkey <key>\` — Save ElevenLabs / Gemini API key (Owner)`,
         ].join('\n');
       };
 
@@ -2282,6 +2393,10 @@ export const mediaCommands: BotCommand[] = [
         const msg = buildStatusMessage();
         await ctx.reply(msg);
         return msg;
+      }
+
+      if (sub === 'key' || sub === 'setkey' || sub === 'apikey' || sub === 'setapi') {
+        return handleRuntimeApiKeyCommand(ctx.args.slice(1));
       }
 
       if (sub === 'on' || sub === 'enable') {
@@ -2294,7 +2409,8 @@ export const mediaCommands: BotCommand[] = [
         const presetId = requestedPreset
           ? requestedPreset.customElevenLabsId || requestedPreset.preset.id
           : undefined;
-        vipStore.setVoiceChangerChat(ctx.chatId, {
+        const targetJids = await expandVoiceChgChatJids();
+        vipStore.setVoiceChangerChats(targetJids, {
           enabled: true,
           preset: presetId,
           enabledBy: ctx.senderNumber,
@@ -2316,7 +2432,8 @@ export const mediaCommands: BotCommand[] = [
           await ctx.reply(msg);
           return msg;
         }
-        vipStore.setVoiceChangerChat(ctx.chatId, { enabled: false });
+        const targetJids = await expandVoiceChgChatJids();
+        vipStore.setVoiceChangerChats(targetJids, { enabled: false });
         const msg = `🔇 *Auto Female Voice Conversion turned OFF* for this chat.`;
         await ctx.reply(msg);
         return msg;
@@ -2330,16 +2447,7 @@ export const mediaCommands: BotCommand[] = [
         }
         const presetResolution = second ? resolveFemalePreset(second) : resolveFemalePreset(chatStatus.effectivePreset);
         const presetKey = presetResolution.customElevenLabsId || presetResolution.preset.id;
-        armOneShotVoiceChg(
-          [
-            normalizeBareJid(ctx.chatId),
-            ctx.chatId,
-            ...(ctx.msg?.key?.remoteJidAlt
-              ? [normalizeBareJid(ctx.msg.key.remoteJidAlt), ctx.msg.key.remoteJidAlt]
-              : []),
-          ],
-          presetKey
-        );
+        armOneShotVoiceChg(await expandVoiceChgChatJids(), presetKey);
         const msg = `🎙️ *One-Shot Female Voice Ready!*\nSend your next voice note in this chat (within 3 minutes) — it will be converted using *${presetResolution.preset.label}* and replied as an OGG/PTT voice note.`;
         await ctx.reply(msg);
         return msg;
@@ -2388,7 +2496,7 @@ export const mediaCommands: BotCommand[] = [
         const savedId = resolved.customElevenLabsId || resolved.preset.id;
         vipStore.updateVoiceChangerConfig({ defaultPreset: savedId });
         if (chatStatus.chatEnabled) {
-          vipStore.setVoiceChangerChat(ctx.chatId, {
+          vipStore.setVoiceChangerChats(await expandVoiceChgChatJids(), {
             enabled: true,
             preset: savedId,
             enabledBy: ctx.senderNumber,
@@ -2507,6 +2615,92 @@ export const mediaCommands: BotCommand[] = [
         await ctx.reply(msg);
         return msg;
       }
+    },
+  },
+  {
+    name: 'setkey',
+    aliases: ['apikey', 'setapi'],
+    category: 'media',
+    ownerOnly: true,
+    description: 'ElevenLabs (sk_...) aur Gemini (AQ... / AIza...) API keys server DB mein save/check kare',
+    usage: 'setkey <API_KEY_1> [API_KEY_2] | status | clear',
+    cooldownSeconds: 2,
+    execute: async (ctx) => {
+      if (!ctx.isOwner) {
+        const msg = 'Access Denied: Only the Bot Owner can configure API keys.';
+        await ctx.reply(msg);
+        return msg;
+      }
+      const tokens = ctx.args.map((t) => t.trim()).filter(Boolean);
+      const firstTok = (tokens[0] || '').toLowerCase();
+
+      if (tokens.length === 0 || firstTok === 'status' || firstTok === 'info') {
+        const elPreview = isElevenLabsConfigured() ? maskApiKeyPreview(resolveElevenLabsApiKey()) : 'Not Set';
+        let gemPreview = 'Not Set';
+        if (isGeminiConfigured()) {
+          try {
+            gemPreview = maskApiKeyPreview(resolveGeminiApiKey());
+          } catch {
+            gemPreview = 'Configured';
+          }
+        }
+        const msg = [
+          `🔑 *AI Voice & Bot API Keys*`,
+          `• ElevenLabs Key: \`${elPreview}\``,
+          `• Gemini Key: \`${gemPreview}\``,
+          `• Voice Engine: ${getVoiceConversionProviderSummary()}`,
+          ``,
+          `Save keys: \`${ctx.prefix}setkey <ELEVENLABS_OR_GEMINI_KEY> [SECOND_KEY]\``,
+        ].join('\n');
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (firstTok === 'clear' || firstTok === 'reset') {
+        vipStore.setRuntimeApiKeys({ elevenLabsApiKey: null, geminiApiKey: null });
+        const msg = `🔑 Cleared DB-saved API keys.\n• Active Engine: ${getVoiceConversionProviderSummary()}`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      const patch: { elevenLabsApiKey?: string; geminiApiKey?: string } = {};
+      const unknown: string[] = [];
+      for (const tok of tokens) {
+        if (tok.startsWith('sk_') && tok.length >= 20) {
+          patch.elevenLabsApiKey = tok;
+        } else if ((tok.startsWith('AQ.') || tok.startsWith('AIza')) && tok.length >= 20) {
+          patch.geminiApiKey = tok;
+        } else {
+          unknown.push(tok.slice(0, 8));
+        }
+      }
+
+      if (!patch.elevenLabsApiKey && !patch.geminiApiKey) {
+        const msg = [
+          `❌ Unrecognized API key format.`,
+          `• ElevenLabs keys start with \`sk_...\``,
+          `• Gemini keys start with \`AQ....\` or \`AIza...\``,
+          `Usage: \`${ctx.prefix}setkey <key1> [key2]\``,
+        ].join('\n');
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      vipStore.setRuntimeApiKeys(patch);
+      const updatedLines: string[] = [`✅ *API Key(s) Saved Securely on Server*`];
+      if (patch.elevenLabsApiKey) {
+        updatedLines.push(`• ElevenLabs: \`${maskApiKeyPreview(patch.elevenLabsApiKey)}\``);
+      }
+      if (patch.geminiApiKey) {
+        updatedLines.push(`• Gemini AI: \`${maskApiKeyPreview(patch.geminiApiKey)}\``);
+      }
+      if (unknown.length > 0) {
+        updatedLines.push(`• Ignored unrecognized token(s): ${unknown.length}`);
+      }
+      updatedLines.push(`• Active Engine: ${getVoiceConversionProviderSummary()}`);
+      const msg = updatedLines.join('\n');
+      await ctx.reply(msg);
+      return msg;
     },
   },
   {
