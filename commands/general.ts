@@ -752,13 +752,17 @@ export const generalCommands: BotCommand[] = [
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const cfg = loadConfig();
-      const officialBotUrl = 'https://fadi-king-md-production-29665dad.up.railway.app';
+      const officialBotUrl = 'https://fadi-king-md-production.up.railway.app';
       const railwayDomain =
         process.env.RAILWAY_PUBLIC_DOMAIN?.trim() || process.env.RAILWAY_STATIC_URL?.trim();
       const configuredPortalUrl = String(cfg.botPortalUrl || '').trim();
+      const normalizedConfigured = configuredPortalUrl.replace(/\/+$/, '');
+      const supersededPortalUrls = new Set([
+        'https://github.com/fadiking/fadi-king-md',
+        'https://fadi-king-md-production-29665dad.up.railway.app',
+      ]);
       const portalUrl =
-        (configuredPortalUrl &&
-        configuredPortalUrl !== 'https://github.com/fadiking/fadi-king-md'
+        (configuredPortalUrl && !supersededPortalUrls.has(normalizedConfigured)
           ? configuredPortalUrl
           : '') ||
         process.env.PUBLIC_PORTAL_URL?.trim() ||

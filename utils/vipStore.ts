@@ -193,10 +193,28 @@ export const vipStore = {
     if (vipsCache) return vipsCache;
     const vips = readStoreKey<VipUser[]>('vips', vipFile, getDefaultVips());
     const cfg = loadConfig();
-    const hasOwner = vips.some((v) => v.number === cfg.ownerNumber);
-    if (!hasOwner && cfg.ownerNumber) {
+    const normalizedOwner = normalizePhone(cfg.ownerNumber);
+    let mutated = false;
+
+    for (let i = 0; i < vips.length; i += 1) {
+      const v = vips[i];
+      if (v.tier === 'owner' && v.number !== normalizedOwner) {
+        if (v.addedBy === 'system') {
+          v.number = normalizedOwner;
+          v.name = cfg.ownerName || v.name || 'FADI KING';
+          v.active = true;
+          mutated = true;
+        } else {
+          v.tier = 'diamond';
+          mutated = true;
+        }
+      }
+    }
+
+    const hasOwner = vips.some((v) => v.number === normalizedOwner);
+    if (!hasOwner && normalizedOwner) {
       vips.unshift({
-        number: cfg.ownerNumber,
+        number: normalizedOwner,
         name: cfg.ownerName || 'FADI KING',
         tier: 'owner',
         token: 'FKMD-KING-0001',
@@ -205,9 +223,74 @@ export const vipStore = {
         pairingCount: 0,
         active: true,
       });
-      dbSeedSync('vips', vips);
+      mutated = true;
+    }
+
+    if (mutated) {
+      dbSetSync('vips', vips);
     }
     vipsCache = vips;
+    return vips;
+  },
+
+  syncOwnerRecord(newOwnerNumber: string, newOwnerName?: string, previousOwnerNumber?: string): VipUser[] {
+    const cleanNew = normalizePhone(newOwnerNumber);
+    const cleanPrev = previousOwnerNumber ? normalizePhone(previousOwnerNumber) : '';
+    const vips = [...this.listVips()];
+    const resolvedName = (newOwnerName || '').trim() || loadConfig().ownerName || 'FADI KING';
+
+    const existingNewIdx = vips.findIndex((v) => v.number === cleanNew);
+    const prevOwnerIdx = vips.findIndex(
+      (v) =>
+        v.number !== cleanNew &&
+        ((cleanPrev && v.number === cleanPrev && v.tier === 'owner') ||
+          (v.tier === 'owner' && v.addedBy === 'system'))
+    );
+
+    // Demote any other owner-tier entries so old owner numbers do not retain stale owner status
+    for (let i = 0; i < vips.length; i += 1) {
+      if (vips[i].number !== cleanNew && vips[i].tier === 'owner' && i !== prevOwnerIdx) {
+        vips[i] = { ...vips[i], tier: 'diamond' };
+      }
+    }
+
+    if (existingNewIdx >= 0) {
+      vips[existingNewIdx] = {
+        ...vips[existingNewIdx],
+        name: resolvedName,
+        tier: 'owner',
+        active: true,
+      };
+      if (prevOwnerIdx >= 0 && prevOwnerIdx !== existingNewIdx) {
+        if (vips[prevOwnerIdx].addedBy === 'system') {
+          vips.splice(prevOwnerIdx, 1);
+        } else {
+          vips[prevOwnerIdx] = { ...vips[prevOwnerIdx], tier: 'diamond' };
+        }
+      }
+    } else if (prevOwnerIdx >= 0) {
+      vips[prevOwnerIdx] = {
+        ...vips[prevOwnerIdx],
+        number: cleanNew,
+        name: resolvedName,
+        tier: 'owner',
+        active: true,
+      };
+    } else if (cleanNew) {
+      vips.unshift({
+        number: cleanNew,
+        name: resolvedName,
+        tier: 'owner',
+        token: 'FKMD-KING-0001',
+        addedBy: 'system',
+        addedAt: new Date().toISOString(),
+        pairingCount: 0,
+        active: true,
+      });
+    }
+
+    vipsCache = vips;
+    dbSetSync('vips', vips);
     return vips;
   },
 

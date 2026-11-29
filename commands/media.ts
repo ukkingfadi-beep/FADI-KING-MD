@@ -2887,7 +2887,7 @@ async function runPlayAudioCommand(ctx: CommandContext): Promise<string> {
 
   const cfg = loadConfig();
   const botName = (cfg.botName || 'FADI KING MD').trim();
-  const portalUrl = (cfg.botPortalUrl || 'https://fadi-king-md-production-29665dad.up.railway.app').trim();
+  const portalUrl = (cfg.botPortalUrl || 'https://fadi-king-md-production.up.railway.app').trim();
 
   if (!ctx.sock || ctx.isSimulated) {
     try {

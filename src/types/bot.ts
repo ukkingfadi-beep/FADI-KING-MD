@@ -48,6 +48,8 @@ export interface PublicStateResponse {
     vipOnlyPairing: boolean;
     prefix: string;
     botName: string;
+    ownerNumber?: string;
+    ownerName?: string;
     activePaidUsersCount: number;
   };
   portalBanner: PortalBannerState;

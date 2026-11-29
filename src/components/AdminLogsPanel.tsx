@@ -76,7 +76,10 @@ export function AdminLogsPanel({ status, adminToken, onRefresh }: AdminLogsPanel
                 <span className={isBotOnline ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
                   {isBotOnline ? 'Online' : 'Offline'}
                 </span>{' '}
-                · Mode {config?.mode === 'self' ? 'Private' : 'Public'} · Prefix {config?.prefix || '.'}
+                · Mode {config?.mode === 'self' ? 'Private' : 'Public'} · Prefix {config?.prefix || '.'} · Owner{' '}
+                <span className="font-mono tabular-nums text-white font-semibold">
+                  +{config?.ownerNumber || '923169760375'}
+                </span>
               </p>
             </div>
           </div>
@@ -103,7 +106,7 @@ export function AdminLogsPanel({ status, adminToken, onRefresh }: AdminLogsPanel
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
           <div>
             <div className="text-xs text-[#948DB8]">Server Status</div>
             <div className="mt-1 text-xl font-semibold text-emerald-400">
@@ -114,6 +117,12 @@ export function AdminLogsPanel({ status, adminToken, onRefresh }: AdminLogsPanel
             <div className="text-xs text-[#948DB8]">Bot Status</div>
             <div className={`mt-1 text-xl font-semibold ${isBotOnline ? 'text-emerald-400' : 'text-amber-300'}`}>
               {isBotOnline ? 'Online' : 'Offline'}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-[#948DB8]">Bot Owner</div>
+            <div className="mt-1 text-sm sm:text-base font-semibold font-mono tabular-nums text-[#DDD6FE] truncate">
+              +{config?.ownerNumber || '923169760375'}
             </div>
           </div>
           <div>

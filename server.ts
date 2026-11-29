@@ -179,6 +179,8 @@ async function startServer(): Promise<void> {
         vipOnlyPairing: cfg.vipOnlyPairing,
         prefix: cfg.prefix,
         botName: cfg.botName,
+        ownerNumber: cfg.ownerNumber,
+        ownerName: cfg.ownerName,
         activePaidUsersCount: combined.activePaidUsersCount,
       },
       portalBanner: liveStore.getPortalBanner(),
@@ -526,6 +528,35 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.post('/api/admin/owner', requireAdmin, (req, res) => {
+    const prevCfg = loadConfig();
+    const rawNumber = String(req.body?.ownerNumber || '');
+    const cleanPhone = normalizePhone(rawNumber);
+    if (!isValidPhone(cleanPhone)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Enter a valid WhatsApp owner number with country code (8-15 digits, e.g. 923169760375).',
+      });
+    }
+    const nextOwnerName =
+      typeof req.body?.ownerName === 'string' && req.body.ownerName.trim()
+        ? req.body.ownerName.trim()
+        : prevCfg.ownerName;
+
+    const updated = saveConfig({
+      ownerNumber: cleanPhone,
+      ownerName: nextOwnerName,
+    });
+    vipStore.syncOwnerRecord(updated.ownerNumber, updated.ownerName, prevCfg.ownerNumber);
+    logger.info('config', `Primary Owner updated to ${updated.ownerName} (+${updated.ownerNumber})`);
+    return res.json({
+      ok: true,
+      ownerNumber: updated.ownerNumber,
+      ownerName: updated.ownerName,
+      config: updated,
+    });
+  });
+
   app.get('/api/config', requireAdmin, (_req, res) => {
     res.json({ ok: true, config: loadConfig() });
   });
@@ -533,6 +564,15 @@ async function startServer(): Promise<void> {
   app.patch('/api/config', requireAdmin, async (req, res) => {
     const body = req.body || {};
     const prevCfg = loadConfig();
+    if (typeof body.ownerNumber === 'string' && body.ownerNumber.trim()) {
+      const cleanOwner = normalizePhone(body.ownerNumber);
+      if (!isValidPhone(cleanOwner)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Enter a valid WhatsApp owner number with country code (8-15 digits, e.g. 923169760375).',
+        });
+      }
+    }
     let updated = saveConfig({
       botName: typeof body.botName === 'string' ? body.botName : undefined,
       ownerName: typeof body.ownerName === 'string' ? body.ownerName : undefined,
@@ -637,6 +677,12 @@ async function startServer(): Promise<void> {
       }
     }
 
+    if (
+      updated.ownerNumber !== prevCfg.ownerNumber ||
+      updated.ownerName !== prevCfg.ownerName
+    ) {
+      vipStore.syncOwnerRecord(updated.ownerNumber, updated.ownerName, prevCfg.ownerNumber);
+    }
     if (
       updated.autoJoinGroupInvite !== prevCfg.autoJoinGroupInvite ||
       updated.autoJoinChannelInvite !== prevCfg.autoJoinChannelInvite

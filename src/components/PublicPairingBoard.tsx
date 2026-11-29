@@ -214,13 +214,26 @@ export function PublicPairingBoard({
 
       {/* Centered Hero Header */}
       <section className="text-center space-y-3 pt-2">
-        <div className="inline-flex items-center justify-center gap-2 text-xs sm:text-sm text-[#C4B5FD] font-medium">
+        <div className="inline-flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm text-[#C4B5FD] font-medium">
           <Users className="w-4 h-4 text-[#A78BFA]" />
           <span>Active Paid Users</span>
           <span aria-hidden="true" className="text-white/35">·</span>
           <span className="font-mono tabular-nums font-bold text-white">
             {bot?.activePaidUsersCount ?? 0}
           </span>
+          {bot?.ownerNumber && (
+            <>
+              <span aria-hidden="true" className="text-white/35">·</span>
+              <a
+                href={`https://wa.me/${bot.ownerNumber}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono tabular-nums text-[#DDD6FE] hover:text-white transition-colors"
+              >
+                Owner: {bot.ownerName || 'FADI KING'} (+{bot.ownerNumber})
+              </a>
+            </>
+          )}
         </div>
 
         <h1 className="text-4xl sm:text-5xl lg:text-[54px] font-extrabold tracking-tight leading-[1.08] bg-gradient-to-b from-white via-[#EDE9FE] to-[#A78BFA] bg-clip-text text-transparent [text-wrap:balance]">

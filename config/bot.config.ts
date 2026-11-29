@@ -129,7 +129,7 @@ const defaultConfig: BotConfig = {
   menuChannelUrl: process.env.MENU_CHANNEL_URL || '',
   botPortalUrl:
     process.env.PUBLIC_PORTAL_URL?.trim() ||
-    'https://fadi-king-md-production-29665dad.up.railway.app',
+    'https://fadi-king-md-production.up.railway.app',
   welcomeMessage: process.env.DEFAULT_WELCOME_MESSAGE || '',
   goodbyeMessage: process.env.DEFAULT_GOODBYE_MESSAGE || '',
   sessionDir,
@@ -225,11 +225,16 @@ export function loadConfig(): BotConfig {
         menuChannelName:
           String(fromDb.menuChannelName || '').trim() || defaultConfig.menuChannelName,
         menuChannelUrl: String(fromDb.menuChannelUrl ?? '').trim(),
-        botPortalUrl:
-          String(fromDb.botPortalUrl || '').trim() &&
-          String(fromDb.botPortalUrl || '').trim() !== 'https://github.com/fadiking/fadi-king-md'
+        botPortalUrl: (() => {
+          const savedPortal = String(fromDb.botPortalUrl || '').trim().replace(/\/+$/, '');
+          const supersededPortals = new Set([
+            'https://github.com/fadiking/fadi-king-md',
+            'https://fadi-king-md-production-29665dad.up.railway.app',
+          ]);
+          return savedPortal && !supersededPortals.has(savedPortal)
             ? String(fromDb.botPortalUrl || '').trim()
-            : defaultConfig.botPortalUrl,
+            : defaultConfig.botPortalUrl;
+        })(),
         welcomeMessage: String(fromDb.welcomeMessage ?? '').trim(),
         goodbyeMessage: String(fromDb.goodbyeMessage ?? '').trim(),
         sessionDir: defaultConfig.sessionDir,
@@ -299,7 +304,14 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       (typeof cleanPartial.ownerName === 'string' ? cleanPartial.ownerName.trim() : '') ||
       String(current.ownerName || '').trim() ||
       defaultConfig.ownerName,
-    ownerNumber: normalizePhone(cleanPartial.ownerNumber ?? current.ownerNumber ?? defaultConfig.ownerNumber),
+    ownerNumber: (() => {
+      const candidate = normalizePhone(
+        cleanPartial.ownerNumber ?? current.ownerNumber ?? defaultConfig.ownerNumber
+      );
+      if (isValidPhone(candidate)) return candidate;
+      const currentClean = normalizePhone(current.ownerNumber ?? defaultConfig.ownerNumber);
+      return isValidPhone(currentClean) ? currentClean : defaultConfig.ownerNumber;
+    })(),
     prefix:
       (typeof cleanPartial.prefix === 'string' ? cleanPartial.prefix : current.prefix || '.')
         .trim()
