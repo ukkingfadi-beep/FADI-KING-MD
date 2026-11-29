@@ -57,6 +57,7 @@ export interface GroupConfig {
   antiScam?: boolean;
   antiStatusMention?: boolean;
   antiVirus?: boolean;
+  antiVirusActivatedBy?: string;
   antiAdd?: boolean;
   antiForward?: boolean;
   antiMedia?: boolean;
@@ -654,6 +655,7 @@ export const vipStore = {
         antiScam: cfg.antiScamGlobal,
         antiStatusMention: cfg.antiStatusMentionGlobal,
         antiVirus: cfg.antiVirusGlobal,
+        antiVirusActivatedBy: '',
         antiAdd: false,
         antiForward: false,
         antiMedia: false,
@@ -686,6 +688,8 @@ export const vipStore = {
           ? found.antiStatusMention
           : cfg.antiStatusMentionGlobal,
       antiVirus: typeof found.antiVirus === 'boolean' ? found.antiVirus : cfg.antiVirusGlobal,
+      antiVirusActivatedBy:
+        typeof found.antiVirusActivatedBy === 'string' ? found.antiVirusActivatedBy : '',
       antiAdd: Boolean(found.antiAdd),
       antiForward: Boolean(found.antiForward),
       antiMedia: Boolean(found.antiMedia),
@@ -724,6 +728,8 @@ export const vipStore = {
           ? g.antiStatusMention
           : cfg.antiStatusMentionGlobal,
       antiVirus: typeof g.antiVirus === 'boolean' ? g.antiVirus : cfg.antiVirusGlobal,
+      antiVirusActivatedBy:
+        typeof g.antiVirusActivatedBy === 'string' ? g.antiVirusActivatedBy : '',
       antiAdd: Boolean(g.antiAdd),
       antiForward: Boolean(g.antiForward),
       antiMedia: Boolean(g.antiMedia),
@@ -774,6 +780,9 @@ export const vipStore = {
       cleanPatch.antiStatusMention = patch.antiStatusMention;
     }
     if (typeof patch.antiVirus === 'boolean') cleanPatch.antiVirus = patch.antiVirus;
+    if (typeof patch.antiVirusActivatedBy === 'string') {
+      cleanPatch.antiVirusActivatedBy = patch.antiVirusActivatedBy.trim();
+    }
     if (typeof patch.antiAdd === 'boolean') cleanPatch.antiAdd = patch.antiAdd;
     if (typeof patch.antiForward === 'boolean') cleanPatch.antiForward = patch.antiForward;
     if (typeof patch.antiMedia === 'boolean') cleanPatch.antiMedia = patch.antiMedia;
@@ -840,6 +849,7 @@ export const vipStore = {
       antiScam: cfg.antiScamGlobal,
       antiStatusMention: cfg.antiStatusMentionGlobal,
       antiVirus: cfg.antiVirusGlobal,
+      antiVirusActivatedBy: '',
       antiAdd: false,
       antiForward: false,
       antiMedia: false,

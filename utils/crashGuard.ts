@@ -835,23 +835,46 @@ export async function inspectAndMitigateThreat(
       `Neutralized ${inspection.severity.toUpperCase()} [${categorySummary}] from +${attackerDisplayNum} in ${chatId} (${scope}) -> ${actionTaken}`
     );
 
-    // Notify Owner IB asynchronously when a VIP IB or Group attack is neutralized (not if Owner IB itself was attacked—avoid unnecessary ping loops; still notify cleanly once if wanted)
-    if (ownerClean && canNotifyCooldown(`owner-alert:${attackerDisplayNum}`, 20_000)) {
-      const ownerJid = `${ownerClean}@s.whatsapp.net`;
-      if (ownerJid !== chatId) {
-        await sock
-          .sendMessage(ownerJid, {
-            text: [
-              `🛡️ *VIP / Group Crash Threat Neutralized*`,
-              `• Scope: *${scope.toUpperCase()}*`,
-              `• Target Chat: \`${chatId}\``,
-              `• Attacker: +${attackerDisplayNum}`,
-              `• Threat: *${categorySummary}*`,
-              `• Action: ${actionTaken}`,
-            ].join('\n'),
-          })
-          .catch(() => {});
+    // Notify ONLY the user who activated Anti-Virus (or the affected sub-session user) — never forward other users' / groups' alerts to the main Owner IB
+    const sessionPnJid = sessionNums[0] ? `${sessionNums[0]}@s.whatsapp.net` : '';
+    let alertRecipientJid = '';
+
+    if (isGroup) {
+      const rawActivator = String(groupCfg?.antiVirusActivatedBy || '').trim();
+      if (rawActivator) {
+        if (rawActivator.includes('@')) {
+          alertRecipientJid = normalizeBareJid(rawActivator);
+        } else {
+          const cleanAct = normalizePhone(rawActivator);
+          if (cleanAct) alertRecipientJid = `${cleanAct}@s.whatsapp.net`;
+        }
+      } else if (!isOwnerSession && sessionPnJid) {
+        // Paired sub-session protecting its own group without an explicit activator -> alert that session's owner, never main Owner IB
+        alertRecipientJid = sessionPnJid;
       }
+    } else if (isOwnerSession && ownerClean) {
+      alertRecipientJid = `${ownerClean}@s.whatsapp.net`;
+    } else if (sessionPnJid) {
+      alertRecipientJid = sessionPnJid;
+    }
+
+    if (
+      alertRecipientJid &&
+      normalizeBareJid(alertRecipientJid) !== normalizeBareJid(chatId) &&
+      canNotifyCooldown(`antivirus-alert:${alertRecipientJid}:${chatId}:${attackerDisplayNum}`, 20_000)
+    ) {
+      await sock
+        .sendMessage(alertRecipientJid, {
+          text: [
+            `🛡️ *Anti-Virus Threat Neutralized*`,
+            `• Scope: *${scope.toUpperCase()}*`,
+            `• Target Chat: \`${chatId}\``,
+            `• Attacker: +${attackerDisplayNum}`,
+            `• Threat: *${categorySummary}*`,
+            `• Action: ${actionTaken}`,
+          ].join('\n'),
+        })
+        .catch(() => {});
     }
 
     return true;

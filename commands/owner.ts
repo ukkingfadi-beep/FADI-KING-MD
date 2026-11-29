@@ -1162,9 +1162,52 @@ export const ownerCommands: BotCommand[] = [
               return msg;
             }
           }
-          vipStore.updateGroupConfig(ctx.chatId, { antiVirus: enabled });
+          let activatorJid = '';
+          if (enabled) {
+            if (isValidPhone(ctx.senderNumber)) {
+              activatorJid = `${ctx.senderNumber}@s.whatsapp.net`;
+            } else if (
+              ctx.senderJid &&
+              isLidUser(ctx.senderJid) &&
+              ctx.sock &&
+              !ctx.isSimulated &&
+              ctx.sock.signalRepository?.lidMapping?.getPNForLID
+            ) {
+              try {
+                const pn = await ctx.sock.signalRepository.lidMapping.getPNForLID(
+                  normalizeBareJid(ctx.senderJid)
+                );
+                const cleanPn = normalizePhone(jidUserPart(pn));
+                if (isValidPhone(cleanPn)) activatorJid = `${cleanPn}@s.whatsapp.net`;
+              } catch {
+                // Ignore LID mapping miss
+              }
+            }
+            if (!activatorJid && ctx.sock && !ctx.isSimulated) {
+              try {
+                const meta = await getCachedGroupMetadata(ctx.sock, ctx.chatId);
+                const senderP = findParticipant(
+                  meta.participants,
+                  ctx.senderCandidates || [ctx.senderJid]
+                );
+                const pPhone = normalizePhone(jidUserPart(senderP?.phoneNumber || senderP?.id));
+                if (isValidPhone(pPhone)) activatorJid = `${pPhone}@s.whatsapp.net`;
+              } catch {
+                // Ignore group metadata lookup failure
+              }
+            }
+            if (!activatorJid) {
+              activatorJid = normalizeBareJid(ctx.senderJid);
+            }
+          }
+
+          vipStore.updateGroupConfig(ctx.chatId, {
+            antiVirus: enabled,
+            antiVirusActivatedBy: enabled ? activatorJid : '',
+          });
+          const activatorLabel = activatorJid ? `+${jidUserPart(activatorJid)}` : 'you';
           const msg = enabled
-            ? `🛡️ *Group Anti-Virus & Zero-Day Shield turned ON!*\nInvisible unicode bombs, malformed protobuf crashes, and exploit payloads will be neutralized, with attackers kicked & blacklisted.`
+            ? `🛡️ *Group Anti-Virus & Zero-Day Shield turned ON!*\nInvisible unicode bombs, malformed protobuf crashes, and exploit payloads will be neutralized, with attackers kicked & blacklisted.\n• Private Alerts: Sent only to *${activatorLabel}*`
             : `⚪ *Group Anti-Virus Shield turned OFF* for this group.`;
           await ctx.reply(msg);
           return msg;
