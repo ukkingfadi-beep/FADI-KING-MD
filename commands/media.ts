@@ -71,6 +71,15 @@ import {
   type SocialPlatform,
 } from '../utils/socialDownloader.ts';
 import { vipStore } from '../utils/vipStore.ts';
+import {
+  armOneShotVoiceChg,
+  convertVoiceNoteToFemaleVoice,
+  FEMALE_VOICE_PRESETS,
+  getVoiceConversionProviderSummary,
+  markBotGeneratedVoiceMsgId,
+  markVoiceChgSourceReplyHandled,
+  resolveFemalePreset,
+} from '../utils/voiceChanger.ts';
 import type { BotCommand, CommandContext } from './types.ts';
 
 function evaluateSafeMath(expr: string): number {
@@ -2155,6 +2164,278 @@ export const mediaCommands: BotCommand[] = [
           : `Bass boost failed: ${errText}`;
         await ctx.reply(friendly);
         return friendly;
+      }
+    },
+  },
+  {
+    name: 'voicechg',
+    aliases: ['vc', 'femalevoice', 'voicechange', 'vchg'],
+    category: 'media',
+    description:
+      'Voice note ya audio ko realistic female voice (OGG/PTT) mein convert kare (reply, trigger, ya auto chat mode)',
+    usage: 'voicechg [reply to voice note | on | off | next | global on/off | preset <name> | status]',
+    cooldownSeconds: 3,
+    execute: async (ctx) => {
+      const cfg = loadConfig();
+      const vcCfg = vipStore.getVoiceChangerConfig();
+      const sub = (ctx.args[0] || '').trim().toLowerCase();
+      const second = (ctx.args[1] || '').trim();
+      const chatStatus = vipStore.getVoiceChangerChatStatus([
+        ctx.chatId,
+        ctx.msg?.key?.remoteJidAlt || '',
+      ]);
+
+      const buildStatusMessage = (): string => {
+        const activePreset = resolveFemalePreset(chatStatus.effectivePreset).preset;
+        const enabledChatCount = Object.values(vcCfg.enabledChats).filter((c) => c.enabled).length;
+        return [
+          `🎙️ *${cfg.botName || 'FADI KING MD'} — Female Voice Converter*`,
+          `• This Chat Auto-Intercept: *${chatStatus.chatEnabled ? 'ON' : 'OFF'}*`,
+          `• Global Outgoing Auto: *${vcCfg.globalAutoFromMe ? 'ON' : 'OFF'}*`,
+          `• Active Female Voice: *${activePreset.label}* (\`${activePreset.id}\`)`,
+          `• Trigger Word: \`${vcCfg.triggerKeyword}\` / \`.voicechg\``,
+          `• Designated Chats: *${enabledChatCount}*`,
+          `• AI Engine: ${getVoiceConversionProviderSummary()}`,
+          ``,
+          `*Commands:*`,
+          `• Reply to any voice note with \`${ctx.prefix}voicechg\` [preset]`,
+          `• \`${ctx.prefix}voicechg on\` [preset] — Auto-convert your outgoing voice notes in this chat`,
+          `• \`${ctx.prefix}voicechg off\` — Disable auto conversion in this chat`,
+          `• \`${ctx.prefix}voicechg next\` [preset] — Convert your very next outgoing voice note`,
+          `• \`${ctx.prefix}voicechg global on/off\` — Auto-convert outgoing voice notes in ALL chats`,
+          `• \`${ctx.prefix}voicechg preset\` — List & select female voice models`,
+        ].join('\n');
+      };
+
+      // Check control subcommands first
+      if (sub === 'status' || sub === 'help' || sub === 'info') {
+        const msg = buildStatusMessage();
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (sub === 'on' || sub === 'enable') {
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can enable automatic `.voicechg` interception.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        const requestedPreset = second ? resolveFemalePreset(second) : null;
+        const presetId = requestedPreset
+          ? requestedPreset.customElevenLabsId || requestedPreset.preset.id
+          : undefined;
+        vipStore.setVoiceChangerChat(ctx.chatId, {
+          enabled: true,
+          preset: presetId,
+          enabledBy: ctx.senderNumber,
+        });
+        const activePreset = resolveFemalePreset(presetId || vcCfg.defaultPreset).preset;
+        const msg = [
+          `🎙️ *Auto Female Voice Conversion turned ON* for this chat.`,
+          `• Female Voice Model: *${activePreset.label}* (\`${activePreset.id}\`)`,
+          `• AI Engine: ${getVoiceConversionProviderSummary()}`,
+          `_Send any outgoing voice note here — the bot will automatically convert it into a realistic female voice note and reply._`,
+        ].join('\n');
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (sub === 'off' || sub === 'disable') {
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can disable `.voicechg` interception.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        vipStore.setVoiceChangerChat(ctx.chatId, { enabled: false });
+        const msg = `🔇 *Auto Female Voice Conversion turned OFF* for this chat.`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (sub === 'next' || sub === 'once') {
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can arm one-shot `.voicechg next`.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        const presetResolution = second ? resolveFemalePreset(second) : resolveFemalePreset(chatStatus.effectivePreset);
+        const presetKey = presetResolution.customElevenLabsId || presetResolution.preset.id;
+        armOneShotVoiceChg(
+          [
+            normalizeBareJid(ctx.chatId),
+            ctx.chatId,
+            ...(ctx.msg?.key?.remoteJidAlt
+              ? [normalizeBareJid(ctx.msg.key.remoteJidAlt), ctx.msg.key.remoteJidAlt]
+              : []),
+          ],
+          presetKey
+        );
+        const msg = `🎙️ *One-Shot Female Voice Ready!*\nSend your next voice note in this chat (within 3 minutes) — it will be converted using *${presetResolution.preset.label}* and replied as an OGG/PTT voice note.`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (sub === 'global') {
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can change global `.voicechg` settings.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        const toggle = second.toLowerCase();
+        if (toggle !== 'on' && toggle !== 'off') {
+          const msg = `Usage: \`${ctx.prefix}voicechg global on\` or \`${ctx.prefix}voicechg global off\`\nCurrent Global Mode: *${vcCfg.globalAutoFromMe ? 'ON' : 'OFF'}*`;
+          await ctx.reply(msg);
+          return msg;
+        }
+        const nextVal = toggle === 'on';
+        vipStore.updateVoiceChangerConfig({ globalAutoFromMe: nextVal });
+        const msg = `🎙️ Global Auto Outgoing Female Voice Conversion is now *${nextVal ? 'ON' : 'OFF'}* across all chats.`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (sub === 'preset' || sub === 'presets' || sub === 'model' || sub === 'voice') {
+        if (!second || second.toLowerCase() === 'list') {
+          const listText = FEMALE_VOICE_PRESETS.map(
+            (p) =>
+              `• \`${p.id}\` — *${p.label}*${p.id === vcCfg.defaultPreset ? ' *(Active Default)*' : ''}\n  _${p.description}_`
+          ).join('\n');
+          const msg = [
+            `🎙️ *Available Female Voice Presets:*`,
+            listText,
+            ``,
+            `Set default: \`${ctx.prefix}voicechg preset <name>\` (or custom ElevenLabs Voice ID)`,
+          ].join('\n');
+          await ctx.reply(msg);
+          return msg;
+        }
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can change the default female voice preset.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        const resolved = resolveFemalePreset(second);
+        const savedId = resolved.customElevenLabsId || resolved.preset.id;
+        vipStore.updateVoiceChangerConfig({ defaultPreset: savedId });
+        if (chatStatus.chatEnabled) {
+          vipStore.setVoiceChangerChat(ctx.chatId, {
+            enabled: true,
+            preset: savedId,
+            enabledBy: ctx.senderNumber,
+          });
+        }
+        const msg = `🎙️ Female Voice Preset updated to *${resolved.customElevenLabsId ? `Custom (${savedId})` : resolved.preset.label}* (\`${savedId}\`).`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (sub === 'trigger') {
+        if (!ctx.isOwner) {
+          const msg = 'Access Denied: Only the Bot Owner can update the `.voicechg` trigger keyword.';
+          await ctx.reply(msg);
+          return msg;
+        }
+        const word = second.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        if (!word || word.length < 2 || word.length > 24) {
+          const msg = `Usage: \`${ctx.prefix}voicechg trigger <keyword>\` (2-24 alphanumeric characters).`;
+          await ctx.reply(msg);
+          return msg;
+        }
+        vipStore.updateVoiceChangerConfig({ triggerKeyword: word });
+        const msg = `🎙️ Voice conversion trigger keyword updated to \`${word}\`.`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
+        const msg = buildStatusMessage();
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      // Convert a replied voice note / audio message directly
+      const ctxInfo = extractContextInfo(ctx.msg.message);
+      const stanzaId = ctxInfo?.stanzaId || '';
+      const quoted = extractQuotedMessage(ctx.msg);
+      const direct = unwrapMessage(ctx.msg.message);
+
+      let targetContent =
+        quoted && detectMediaType(quoted) === 'audio'
+          ? quoted
+          : direct && detectMediaType(direct) === 'audio'
+            ? direct
+            : null;
+      let targetKey: WAMessageKey = ctx.msg.key;
+
+      if ((!targetContent || !hasValidMediaPayload(targetContent)) && stanzaId && ctx.getCachedMessage) {
+        const cached =
+          ctx.getCachedMessage(ctx.chatId, stanzaId) ||
+          (ctx.msg.key?.remoteJidAlt ? ctx.getCachedMessage(ctx.msg.key.remoteJidAlt, stanzaId) : undefined);
+        const cachedInner = cached?.message ? unwrapMessage(cached.message) || cached.message : null;
+        if (cachedInner && detectMediaType(cachedInner) === 'audio' && hasValidMediaPayload(cachedInner)) {
+          targetContent = cachedInner;
+          targetKey = cached?.key || targetKey;
+        }
+      }
+
+      if (!targetContent || !hasValidMediaPayload(targetContent)) {
+        const msg = buildStatusMessage();
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      const durationSec = Number(targetContent.audioMessage?.seconds || 0);
+      if (durationSec > 180) {
+        const msg = 'Voice note is too long for conversion (maximum 3 minutes). Send a shorter voice note.';
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      const explicitPresetArg = ctx.args[0]?.trim();
+      const presetToUse = explicitPresetArg || chatStatus.effectivePreset;
+
+      try {
+        if (ctx.msg.key) {
+          void ctx.sock.sendMessage(ctx.chatId, { react: { text: '🎙️', key: ctx.msg.key } }).catch(() => {});
+        }
+        const rawAudio = await downloadMessageMedia(ctx.sock, {
+          key: targetKey,
+          message: targetContent,
+        } as WAMessage);
+
+        const converted = await convertVoiceNoteToFemaleVoice({
+          audioBuffer: rawAudio,
+          inputMimeType: targetContent.audioMessage?.mimetype || 'audio/ogg; codecs=opus',
+          presetName: presetToUse,
+          explicitPresetRequested: Boolean(explicitPresetArg),
+        });
+
+        markVoiceChgSourceReplyHandled(ctx.msg.key?.id);
+        const sent = await ctx.sock.sendMessage(
+          ctx.chatId,
+          {
+            audio: converted.buffer,
+            mimetype: converted.mimetype,
+            ptt: true,
+            seconds: converted.seconds,
+            ...(converted.waveform ? { waveform: converted.waveform } : {}),
+          },
+          { quoted: ctx.msg }
+        );
+        if (sent?.key?.id) {
+          markBotGeneratedVoiceMsgId(sent.key.id);
+        }
+        if (ctx.msg.key) {
+          void ctx.sock.sendMessage(ctx.chatId, { react: { text: '✅', key: ctx.msg.key } }).catch(() => {});
+        }
+        return `Converted voice note to realistic female voice (${converted.presetLabel}) via ${converted.provider}.`;
+      } catch (err) {
+        if (ctx.msg.key) {
+          void ctx.sock.sendMessage(ctx.chatId, { react: { text: '❌', key: ctx.msg.key } }).catch(() => {});
+        }
+        const msg = `🎙️ Voice conversion failed: ${(err as Error).message}`;
+        await ctx.reply(msg);
+        return msg;
       }
     },
   },

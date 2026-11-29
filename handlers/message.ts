@@ -7,17 +7,31 @@ import {
   extractBodyText,
   extractContextInfo,
   getBotJids,
+  hasValidMediaPayload,
+  isLidUser,
   jidUserPart,
   normalizeBareJid,
   rememberUserName,
   resolveSenderInfo,
+  unwrapMessage,
 } from '../utils/jidHelper.ts';
 import { logger } from '../utils/logger.ts';
+import { downloadMessageMedia } from '../utils/mediaHelper.ts';
 import { inspectAndMitigateThreat } from '../utils/crashGuard.ts';
 import { recordChatMessage } from '../utils/chatHistoryStore.ts';
 import { commandRateLimiter, getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { formatDurationHuman } from '../utils/reminderStore.ts';
 import { vipStore } from '../utils/vipStore.ts';
+import {
+  consumeOneShotVoiceChg,
+  convertVoiceNoteToFemaleVoice,
+  isBotGeneratedVoiceMsgId,
+  isReplyToConvertedVoiceSource,
+  markBotGeneratedVoiceMsgId,
+  markVoiceChgSourceReplyHandled,
+  releaseVoiceChgMsg,
+  tryLockVoiceChgMsg,
+} from '../utils/voiceChanger.ts';
 import {
   dispatchOpenGcProtectedPost,
   enforceAdvancedGroupGuards,
@@ -237,6 +251,112 @@ export async function handleIncomingMessage(
           },
         })
         .catch(() => {});
+    }
+
+    // Intercept outgoing or triggered voice notes for .voicechg realistic female voice conversion
+    const unwrappedMsg = unwrapMessage(msg.message);
+    if (unwrappedMsg?.audioMessage && hasValidMediaPayload(unwrappedMsg)) {
+      const incomingMsgId = msg.key.id || '';
+      const audioCtx = unwrappedMsg.audioMessage.contextInfo;
+      const isAlreadyBotVoice =
+        isBotGeneratedVoiceMsgId(incomingMsgId) ||
+        (Boolean(msg.key.fromMe) && isReplyToConvertedVoiceSource(audioCtx?.stanzaId));
+
+      if (!isAlreadyBotVoice) {
+        const chatCandidates = new Set<string>([
+          normalizeBareJid(chatId),
+          chatId,
+          ...(msg.key.remoteJidAlt ? [normalizeBareJid(msg.key.remoteJidAlt), msg.key.remoteJidAlt] : []),
+        ]);
+        if (!isGroup && sock.signalRepository?.lidMapping) {
+          try {
+            if (isLidUser(chatId) && sock.signalRepository.lidMapping.getPNForLID) {
+              const pn = await sock.signalRepository.lidMapping.getPNForLID(normalizeBareJid(chatId));
+              if (pn) chatCandidates.add(normalizeBareJid(pn));
+            } else if (
+              chatId.endsWith('@s.whatsapp.net') &&
+              sock.signalRepository.lidMapping.getLIDForPN
+            ) {
+              const lid = await sock.signalRepository.lidMapping.getLIDForPN(normalizeBareJid(chatId));
+              if (lid) chatCandidates.add(normalizeBareJid(lid));
+            }
+          } catch {
+            // Ignore LID/PN lookup miss
+          }
+        }
+
+        const candidateList = Array.from(chatCandidates).filter(Boolean);
+        const vcStatus = vipStore.getVoiceChangerChatStatus(candidateList);
+        const oneShot = msg.key.fromMe ? consumeOneShotVoiceChg(candidateList) : { matched: false };
+
+        const lowerBody = body.toLowerCase();
+        const triggerToken = (vcStatus.triggerKeyword || 'voicechg').toLowerCase();
+        const hasTriggerText =
+          Boolean(lowerBody) &&
+          (lowerBody.includes(`.${triggerToken}`) ||
+            lowerBody.includes(`#${triggerToken}`) ||
+            lowerBody.split(/\s+/).includes(triggerToken) ||
+            lowerBody.includes('.voicechg'));
+
+        const shouldAutoConvertOutgoing =
+          Boolean(msg.key.fromMe) &&
+          (vcStatus.chatEnabled || vcStatus.globalAutoFromMe || oneShot.matched);
+        const shouldTriggerExplicitly = hasTriggerText && (isOwner || isVip);
+
+        if ((shouldAutoConvertOutgoing || shouldTriggerExplicitly) && tryLockVoiceChgMsg(incomingMsgId)) {
+          try {
+            if (msg.key.id) {
+              void sock.sendMessage(chatId, { react: { text: '🎙️', key: msg.key } }).catch(() => {});
+            }
+            const sourceAudioBuf = await downloadMessageMedia(sock, msg);
+            const selectedPreset = oneShot.preset || vcStatus.effectivePreset;
+            const converted = await convertVoiceNoteToFemaleVoice({
+              audioBuffer: sourceAudioBuf,
+              inputMimeType: unwrappedMsg.audioMessage.mimetype || 'audio/ogg; codecs=opus',
+              presetName: selectedPreset,
+              explicitPresetRequested: Boolean(oneShot.preset),
+            });
+            markVoiceChgSourceReplyHandled(incomingMsgId);
+            const sent = await sock.sendMessage(
+              chatId,
+              {
+                audio: converted.buffer,
+                mimetype: converted.mimetype,
+                ptt: true,
+                seconds: converted.seconds,
+                ...(converted.waveform ? { waveform: converted.waveform } : {}),
+              },
+              { quoted: msg }
+            );
+            if (sent?.key?.id) {
+              markBotGeneratedVoiceMsgId(sent.key.id);
+            }
+            if (msg.key.id) {
+              void sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+            }
+            logger.cmd(
+              'voicechg',
+              `Converted voice note in ${chatId} via ${converted.provider} (${converted.presetId})`
+            );
+            return;
+          } catch (vcErr) {
+            logger.error('voicechg', `Voice conversion failed: ${(vcErr as Error).message}`);
+            if (msg.key.id) {
+              void sock.sendMessage(chatId, { react: { text: '❌', key: msg.key } }).catch(() => {});
+            }
+            await sock
+              .sendMessage(
+                chatId,
+                { text: `🎙️ Voice conversion failed: ${(vcErr as Error).message}` },
+                { quoted: msg }
+              )
+              .catch(() => {});
+            return;
+          } finally {
+            releaseVoiceChgMsg(incomingMsgId);
+          }
+        }
+      }
     }
 
     if (!body) return;
@@ -502,7 +622,8 @@ export async function handleIncomingMessage(
 
       if (waitMs > 0) {
         if (!cfg.singleTick) {
-          const presenceMode = command.name === 'tts' ? 'recording' : 'composing';
+          const presenceMode =
+            command.name === 'tts' || command.name === 'voicechg' ? 'recording' : 'composing';
           void sock.sendPresenceUpdate(presenceMode, chatId).catch(() => {});
         }
         await new Promise((resolve) => setTimeout(resolve, waitMs));

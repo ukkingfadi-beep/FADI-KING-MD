@@ -10,6 +10,7 @@ import {
   registerDbHydrationHook,
   resolveDataDir,
 } from './db.ts';
+import { normalizeBareJid } from './jidHelper.ts';
 
 export type VipTier = 'owner' | 'diamond' | 'gold';
 
@@ -132,6 +133,20 @@ const vipFile = path.join(dbDir, 'vip.json');
 const groupsFile = path.join(dbDir, 'groups.json');
 const pairingLogsFile = path.join(dbDir, 'pairing_logs.json');
 
+export interface VoiceChangerChatSetting {
+  enabled: boolean;
+  preset?: string;
+  enabledBy?: string;
+  updatedAt: string;
+}
+
+export interface VoiceChangerConfig {
+  enabledChats: Record<string, VoiceChangerChatSetting>;
+  globalAutoFromMe: boolean;
+  defaultPreset: string;
+  triggerKeyword: string;
+}
+
 let vipsCache: VipUser[] | null = null;
 let pairedUsersCache: PairedUserEntry[] | null = null;
 let groupsCache: Record<string, GroupConfig> | null = null;
@@ -141,6 +156,7 @@ let bannedUsersCache: BannedUserEntry[] | null = null;
 let protectedPostsCache: Record<string, ProtectedPostEntry> | null = null;
 let afkUsersCache: Record<string, AfkUserEntry> | null = null;
 let commandTimingsCache: Record<string, CommandTimingRule> | null = null;
+let voiceChangerCache: VoiceChangerConfig | null = null;
 
 registerDbHydrationHook(() => {
   vipsCache = null;
@@ -152,6 +168,7 @@ registerDbHydrationHook(() => {
   protectedPostsCache = null;
   afkUsersCache = null;
   commandTimingsCache = null;
+  voiceChangerCache = null;
 });
 
 function readStoreKey<T>(key: string, legacyPath: string, fallback: T): T {
@@ -1156,5 +1173,120 @@ export const vipStore = {
     commandTimingsCache = map;
     dbSetSync('command_timings', map);
     return { ...map };
+  },
+
+  getVoiceChangerConfig(): VoiceChangerConfig {
+    if (!voiceChangerCache) {
+      const stored = dbGetSync<Partial<VoiceChangerConfig>>('voice_changer');
+      const normalizedChats: Record<string, VoiceChangerChatSetting> = {};
+      if (stored?.enabledChats && typeof stored.enabledChats === 'object') {
+        for (const [k, v] of Object.entries(stored.enabledChats)) {
+          const normKey = normalizeBareJid(k) || k.trim();
+          if (!normKey || !v || typeof v !== 'object') continue;
+          normalizedChats[normKey] = {
+            enabled: Boolean(v.enabled),
+            preset: typeof v.preset === 'string' && v.preset.trim() ? v.preset.trim().toLowerCase() : undefined,
+            enabledBy: typeof v.enabledBy === 'string' ? v.enabledBy : undefined,
+            updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : new Date().toISOString(),
+          };
+        }
+      }
+      voiceChangerCache = {
+        enabledChats: normalizedChats,
+        globalAutoFromMe: Boolean(stored?.globalAutoFromMe),
+        defaultPreset:
+          typeof stored?.defaultPreset === 'string' && stored.defaultPreset.trim()
+            ? stored.defaultPreset.trim().toLowerCase()
+            : 'aria',
+        triggerKeyword:
+          typeof stored?.triggerKeyword === 'string' && stored.triggerKeyword.trim()
+            ? stored.triggerKeyword.trim().toLowerCase()
+            : 'voicechg',
+      };
+    }
+    return {
+      ...voiceChangerCache,
+      enabledChats: { ...voiceChangerCache.enabledChats },
+    };
+  },
+
+  updateVoiceChangerConfig(
+    patch: Partial<Pick<VoiceChangerConfig, 'globalAutoFromMe' | 'defaultPreset' | 'triggerKeyword'>>
+  ): VoiceChangerConfig {
+    const current = this.getVoiceChangerConfig();
+    const next: VoiceChangerConfig = {
+      enabledChats: { ...current.enabledChats },
+      globalAutoFromMe:
+        typeof patch.globalAutoFromMe === 'boolean'
+          ? patch.globalAutoFromMe
+          : current.globalAutoFromMe,
+      defaultPreset:
+        typeof patch.defaultPreset === 'string' && patch.defaultPreset.trim()
+          ? patch.defaultPreset.trim().toLowerCase()
+          : current.defaultPreset,
+      triggerKeyword:
+        typeof patch.triggerKeyword === 'string' && patch.triggerKeyword.trim()
+          ? patch.triggerKeyword.trim().toLowerCase()
+          : current.triggerKeyword,
+    };
+    voiceChangerCache = next;
+    dbSetSync('voice_changer', next);
+    return { ...next, enabledChats: { ...next.enabledChats } };
+  },
+
+  setVoiceChangerChat(
+    chatId: string,
+    patch: { enabled: boolean; preset?: string; enabledBy?: string }
+  ): VoiceChangerConfig {
+    const current = this.getVoiceChangerConfig();
+    const key = normalizeBareJid(chatId) || chatId.trim();
+    const nextChats = { ...current.enabledChats };
+    if (key) {
+      if (!patch.enabled) {
+        delete nextChats[key];
+      } else {
+        nextChats[key] = {
+          enabled: true,
+          preset: patch.preset?.trim() ? patch.preset.trim().toLowerCase() : current.enabledChats[key]?.preset,
+          enabledBy: patch.enabledBy || current.enabledChats[key]?.enabledBy,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
+    const next: VoiceChangerConfig = {
+      ...current,
+      enabledChats: nextChats,
+    };
+    voiceChangerCache = next;
+    dbSetSync('voice_changer', next);
+    return { ...next, enabledChats: { ...next.enabledChats } };
+  },
+
+  getVoiceChangerChatStatus(chatCandidates: string[]): {
+    chatEnabled: boolean;
+    globalAutoFromMe: boolean;
+    effectivePreset: string;
+    triggerKeyword: string;
+  } {
+    const cfg = this.getVoiceChangerConfig();
+    let matchedSetting: VoiceChangerChatSetting | undefined;
+    for (const candidate of chatCandidates) {
+      if (!candidate) continue;
+      const bare = normalizeBareJid(candidate) || candidate.trim();
+      if (cfg.enabledChats[bare]?.enabled) {
+        matchedSetting = cfg.enabledChats[bare];
+        break;
+      }
+      if (cfg.enabledChats[candidate]?.enabled) {
+        matchedSetting = cfg.enabledChats[candidate];
+        break;
+      }
+    }
+    return {
+      chatEnabled: Boolean(matchedSetting?.enabled),
+      globalAutoFromMe: cfg.globalAutoFromMe,
+      effectivePreset: matchedSetting?.preset || cfg.defaultPreset || 'aria',
+      triggerKeyword: cfg.triggerKeyword || 'voicechg',
+    };
   },
 };
