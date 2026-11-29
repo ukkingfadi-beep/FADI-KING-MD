@@ -157,11 +157,11 @@ async function executeSaveStatusCommand(
   ctx: CommandContext,
   groupFirst: boolean
 ): Promise<string> {
-  const cmdLabel = groupFirst ? `${ctx.prefix}gcstatussave` : `${ctx.prefix}savestatus`;
+  const cmdLabel = groupFirst ? `${ctx.prefix}gcsave` : `${ctx.prefix}svstatus`;
   if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
     const msg = groupFirst
-      ? 'Tag/reply to a group status mention card (`@ This group was mentioned`), mention `@user`, or run `.gcstatussave` inside a group to save the status to this chat and your IB.'
-      : 'Mention `@user`, pass a phone number, or reply to a WhatsApp Status / status mention with `.savestatus` to save their status in both this chat and your IB.';
+      ? 'Tag/reply to a group status mention card (`@ This group was mentioned`), mention `@user`, or run `.gcsave` inside a group to save the status to this chat and your IB.'
+      : 'Mention `@user`, pass a phone number, or reply to a WhatsApp Status / status mention with `.svstatus` to save their status in both this chat and your IB.';
     await ctx.reply(msg);
     return msg;
   }
@@ -667,8 +667,8 @@ async function executeSaveStatusCommand(
             .join('\n')}`
         : '';
     const msg = groupFirst
-      ? `Reply/tag any group status mention card, or mention someone with \`${ctx.prefix}gcstatussave @user\` (or \`${ctx.prefix}gcstatussave 923001234567\`).${activeHint}`
-      : `Mention someone, pass a phone number, or reply to a status/mention card.\nUsage: \`${ctx.prefix}savestatus @user\` or \`${ctx.prefix}savestatus 923001234567\`${activeHint}`;
+      ? `Reply/tag any group status mention card, or mention someone with \`${ctx.prefix}gcsave @user\` (or \`${ctx.prefix}gcsave 923001234567\`).${activeHint}`
+      : `Mention someone, pass a phone number, or reply to a status/mention card.\nUsage: \`${ctx.prefix}svstatus @user\` or \`${ctx.prefix}svstatus 923001234567\`${activeHint}`;
     await ctx.reply(msg);
     return msg;
   }
@@ -706,6 +706,36 @@ async function executeSaveStatusCommand(
     await ctx.reply(msg);
     return msg;
   }
+}
+
+const recentCmdRoasts = new Set<string>();
+const recentCmdRoastQueue: string[] = [];
+let fallbackRoastBag: number[] = [];
+
+function rememberCmdRoast(line: string): void {
+  const key = line.trim();
+  if (!key || recentCmdRoasts.has(key)) return;
+  recentCmdRoasts.add(key);
+  recentCmdRoastQueue.push(key);
+  if (recentCmdRoastQueue.length > 60) {
+    const oldest = recentCmdRoastQueue.shift();
+    if (oldest) recentCmdRoasts.delete(oldest);
+  }
+}
+
+function pickNextFallbackRoast(
+  templates: Array<(name: string) => string>,
+  targetName: string
+): string {
+  if (fallbackRoastBag.length === 0) {
+    fallbackRoastBag = templates.map((_, idx) => idx);
+    for (let i = fallbackRoastBag.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [fallbackRoastBag[i], fallbackRoastBag[j]] = [fallbackRoastBag[j], fallbackRoastBag[i]];
+    }
+  }
+  const idx = fallbackRoastBag.pop() ?? 0;
+  return templates[idx](targetName);
 }
 
 export const mediaCommands: BotCommand[] = [
@@ -1284,22 +1314,22 @@ export const mediaCommands: BotCommand[] = [
     },
   },
   {
-    name: 'savestatus',
-    aliases: ['statusdl', 'getstatus'],
+    name: 'svstatus',
+    aliases: ['savestatus', 'statusdl', 'getstatus'],
     category: 'media',
     description:
       'Kisi ko bhi mention/number/reply karke uska WhatsApp Status media (photo/video/audio) isi chat aur aapke inbox (IB) mein save kare',
-    usage: 'savestatus [@user | number | reply] [all]',
+    usage: 'svstatus [@user | number | reply] [all]',
     cooldownSeconds: 2,
     execute: async (ctx) => executeSaveStatusCommand(ctx, false),
   },
   {
-    name: 'gcstatussave',
-    aliases: ['savestatusgc', 'gcstatusdl', 'statussavegc', 'gcsavestatus'],
+    name: 'gcsave',
+    aliases: ['gcstatussave', 'savestatusgc', 'gcstatusdl', 'statussavegc', 'gcsavestatus'],
     category: 'media',
     description:
       'Group mein lagaya ya mention kiya hua WhatsApp Status tag/reply ya @mention karke isi chat aur IB mein save kare',
-    usage: 'gcstatussave [reply to status mention | @user | number] [all]',
+    usage: 'gcsave [reply to status mention | @user | number] [all]',
     cooldownSeconds: 2,
     execute: async (ctx) => executeSaveStatusCommand(ctx, true),
   },
@@ -1506,7 +1536,7 @@ export const mediaCommands: BotCommand[] = [
       }
 
       if (!inner) {
-        const msg = `Reply to a WhatsApp Status, photo, video, audio, or View-Once with \`${ctx.prefix}save\` (or use \`${ctx.prefix}savestatus @user\`).`;
+        const msg = `Reply to a WhatsApp Status, photo, video, audio, or View-Once with \`${ctx.prefix}save\` (or use \`${ctx.prefix}svstatus @user\`).`;
         await ctx.reply(msg);
         return msg;
       }
@@ -1846,18 +1876,18 @@ export const mediaCommands: BotCommand[] = [
     },
   },
   {
-    name: 'contactsave',
-    aliases: ['savecontact', 'vcard', 'vcf'],
+    name: 'vcf',
+    aliases: ['contactsave', 'savecontact', 'vcard'],
     category: 'media',
     description: 'Replied/mentioned member ka contact vCard banaye taaki owner number save kar sake',
-    usage: 'contactsave [@user | phone | reply] [Optional Custom Name]',
+    usage: 'vcf [@user | phone | reply] [Optional Custom Name]',
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const candidates = extractRawTargetCandidates(ctx.msg, ctx.args);
       let targetJid = candidates[0] || (!ctx.isGroup ? ctx.chatId : '');
 
       if (!targetJid) {
-        const msg = `Reply to a member's message, mention \`@user\`, or pass a phone number with \`${ctx.prefix}contactsave\`.`;
+        const msg = `Reply to a member's message, mention \`@user\`, or pass a phone number with \`${ctx.prefix}vcf\`.`;
         await ctx.reply(msg);
         return msg;
       }
@@ -1922,7 +1952,7 @@ export const mediaCommands: BotCommand[] = [
     name: 'roast',
     aliases: ['burn', 'tease'],
     category: 'media',
-    description: 'Mentioned ya replied user ko halka-phulka funny aur friendly roast kare',
+    description: 'Mentioned ya replied user ko har baar naya aur alag funny roast kare (no repeat)',
     usage: 'roast [@user | name | reply]',
     cooldownSeconds: 4,
     execute: async (ctx) => {
@@ -1935,22 +1965,62 @@ export const mediaCommands: BotCommand[] = [
         cleanedArgs.join(' ').trim() ||
         (targetNum ? `+${targetNum}` : ctx.pushName || 'Dost');
 
-      const fallbackRoasts = [
-        `Bhai ${targetName}, aapka Wi-Fi bhi aapke plans se zyada stable lagta hai! 😂`,
-        `${targetName}, itna slow reply karte ho ke WhatsApp khud "Last seen last year" likhne wala hai! 😅`,
-        `${targetName}, aapka alarm subah bajta hai toh phone bhi bolta hai "Rehne de bhai, kal uthna". ⏰😂`,
-        `${targetName}, group mein aapki entry aisi hoti hai jaise charger 1% par lagaya ho! ⚡😄`,
-        `${targetName}, itne serious mat bano — Google bhi kabhi kabhi "Did you mean..." puch leta hai! 🤣`,
+      const roastTemplates: Array<(n: string) => string> = [
+        (n) => `${n}, aapka "bas 5 minute mein nikal raha hoon" sun kar Google Maps bhi time zone badal leta hai! 🗺️😂`,
+        (n) => `${n}, subah ka alarm bhi aapko dekh kar bolta hai "rehne de bhai, kal se gym pakka"! 🏋️‍♂️😅`,
+        (n) => `${n}, aapki battery hamesha 2% par hoti hai par confidence bilkul 100% Full Charge! 🔋😎`,
+        (n) => `${n}, online shopping cart mein 18 cheezein daal kar app band karne ka Olympic gold medal aapke naam hai! 🛒🤣`,
+        (n) => `${n}, jab aap "typing..." likh kar 4 minute baad sirf "hmm" bhejte ho, toh keyboard bhi sharma jata hai! ⌨️💀`,
+        (n) => `${n}, aapka Monday wala diet plan abhi tak pichle saal ke Monday ka wait kar raha hai! 🍕😂`,
+        (n) => `${n}, gully cricket mein 0 par out ho kar bolna "yeh toh trial ball thi" sirf aapki specialty hai! 🏏😜`,
+        (n) => `${n}, aapke phone ki gallery mein 9 hazaar screenshots hain aur unmein se ek bhi kaam ka nahi! 📸🤣`,
+        (n) => `${n}, aap 4 minute ka voice note bhejte ho aur uska matlab sirf "haan theek hai" hota hai! 🎙️😵`,
+        (n) => `${n}, selfie mein 9 filters lagane ke baad caption "No filter, natural glow" likhna koi aapse seekhe! ✨😂`,
+        (n) => `${n}, fridge khol kar 5 baar dekhna jaise andar khud biryani ban kar ready ho rahi ho — full aapki aadat! 🍲😅`,
+        (n) => `${n}, exam se ek raat pehle poora syllabus khatam karne ki koshish aur 4 cup chai — legendary combination! ☕📚`,
+        (n) => `${n}, jab chai ka bill aata hai toh aapka haath jeb mein nahi, seedha washroom ki taraf jata hai! 💸🤣`,
+        (n) => `${n}, PUBG/FreeFire mein khud zone se bahar mar kar bolna "bhai ping high ho gaya tha"! 🎮😂`,
+        (n) => `${n}, aapka dimagh Google Chrome jaisa hai — 27 tabs khule hain aur pata hi nahi awaz kahan se aa rahi! 🧠🔥`,
+        (n) => `${n}, itne DP aur bio change karte ho ke WhatsApp server bhi puchta hai "nayi id banani hai kya?" 🖼️😅`,
+        (n) => `${n}, aapki driving skill aisi hai ke gali mein log pehle hi bike side par laga lete hain! 🛵🤣`,
+        (n) => `${n}, har shop ke sheeshe aur car ke side-mirror mein baal set karne ka world record aapke paas hai! 🪞😎`,
+        (n) => `${n}, group mein poora din gayab aur jahan koi lafda ya giveaway shuru ho — sabse pehle "kya scene hai?" 👀😂`,
+        (n) => `${n}, raat 3 baje itni gehri baatein karte ho ke lagta hai abhi PhD complete karoge, aur subah 12 baje uthte ho! 🌙🤣`,
+        (n) => `${n}, GPS laga kar bhi apne hi mohalle mein galat turn lene ka talent har kisi mein nahi hota! 🧭😜`,
+        (n) => `${n}, khud din bhar reels scroll karte ho aur status lagate ho "Busy with goals & hustle"! 📱🔥`,
+        (n) => `${n}, aapki yaadasht itni tez hai ke kamre mein ja kar khud bhool jate ho lene kya aaye the! 🤦‍♂️😂`,
+        (n) => `${n}, sabko pyar aur career ki advice dete ho jabke khud ka charger bhi udhaar par chal raha hai! 🔌😅`,
+        (n) => `${n}, aapka "kal se jaldi sounga" Netflix ke agle episode ke aage har roz haar jata hai! 🎬🤣`,
+        (n) => `${n}, jab biryani mein elaichi aa jaye toh aapka chehra kisi drama serial ke climax jaisa ho jata hai! 🍚😭`,
+        (n) => `${n}, group photo mein peeche khade ho kar bhi aisa pose dete ho jaise poori film ke hero aap hi ho! 🕺😂`,
+        (n) => `${n}, itne memes save karte ho ke lagta hai NASA se zyada storage sirf aapke WhatsApp folder mein hai! 💾🤣`,
+        (n) => `${n}, aapke "acha suno" ke baad jo kahani aati hai usmein kam se kam 3 seasons aur 12 characters hote hain! 🎭😜`,
+        (n) => `${n}, barish hote hi aapka pehla khayal kaam ka nahi, pakodon aur samoson ka hota hai! 🌧️🥟`,
+        (n) => `${n}, aap message seen kar ke 5 ghante baad reply karte ho: "yaar notification nahi aayi"! 🔕😂`,
+        (n) => `${n}, aapke pass har mushkil ka ek hi solution hai: "chal chai peete hain, phir dekhte hain"! ☕😎`,
+        (n) => `${n}, aap "main kisi ko nahi bataunga" bol kar 10 minute mein breaking news channel ban jate ho! 📺🤣`,
+        (n) => `${n}, sardi mein nahaane ke naam par aapki himmat bhi "Try again later" bol deti hai! 🚿❄️`,
+        (n) => `${n}, aapke jokes par hasne se pehle log ek second sochte hain ke hasna hai ya dua karni hai! 🤲😂`,
+        (n) => `${n}, itna attitude dikhate ho jaise ghar mein AC ka remote sirf aapke control mein rehta ho! ❄️😏`,
       ];
 
-      let roastLine = fallbackRoasts[Math.floor(Math.random() * fallbackRoasts.length)];
+      let roastLine = pickNextFallbackRoast(roastTemplates, targetName);
       if (isGeminiConfigured()) {
         try {
-          roastLine = await generatePlayfulRoast(targetName);
+          const aiRoast = await Promise.race([
+            generatePlayfulRoast(targetName),
+            new Promise<string>((_, reject) =>
+              setTimeout(() => reject(new Error('Roast AI timeout')), 7000)
+            ),
+          ]);
+          if (aiRoast && !recentCmdRoasts.has(aiRoast)) {
+            roastLine = aiRoast;
+          }
         } catch {
-          // Use playful fallback if Gemini request temporarily fails
+          // Use non-repeating fallback deck if Gemini is slow or temporarily fails
         }
       }
+      rememberCmdRoast(roastLine);
 
       const headerTag = targetNum ? `@${targetNum}` : `*${targetName}*`;
       const output = `🔥 ${headerTag}\n${roastLine}`;
@@ -2440,15 +2510,15 @@ export const mediaCommands: BotCommand[] = [
     },
   },
   {
-    name: 'stickerinfo',
-    aliases: ['sinfo', 'stickerdata', 'stinfo'],
+    name: 'sinfo',
+    aliases: ['stickerinfo', 'stickerdata', 'stinfo'],
     category: 'media',
     description: 'Replied sticker ka pack name, author/publisher, animated/static type aur dimensions inspect kare',
-    usage: 'stickerinfo (reply to a sticker)',
+    usage: 'sinfo (reply to a sticker)',
     cooldownSeconds: 2,
     execute: async (ctx) => {
       if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
-        const msg = 'Reply to any WhatsApp sticker with `.stickerinfo` to inspect its pack name, author, type, and dimensions.';
+        const msg = 'Reply to any WhatsApp sticker with `.sinfo` to inspect its pack name, author, type, and dimensions.';
         await ctx.reply(msg);
         return msg;
       }
@@ -2456,7 +2526,7 @@ export const mediaCommands: BotCommand[] = [
       const quoted = extractQuotedMessage(ctx.msg);
       const stickerMsg = quoted?.stickerMessage;
       if (!stickerMsg) {
-        const msg = `Reply to a WhatsApp sticker using \`${ctx.prefix}stickerinfo\`.`;
+        const msg = `Reply to a WhatsApp sticker using \`${ctx.prefix}sinfo\`.`;
         await ctx.reply(msg);
         return msg;
       }

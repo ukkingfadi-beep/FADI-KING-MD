@@ -131,11 +131,84 @@ export async function generateGrammarCorrection(text: string): Promise<string> {
   );
 }
 
+const ROAST_ANGLES: string[] = [
+  'always starting a gym/diet tomorrow (Monday forever)',
+  'saying "on my way / pohanch gaya" while still on the bed',
+  '3 AM overthinking & philosophy mode in group chat',
+  '2% phone battery panic without carrying a charger',
+  'adding 15 items to online shopping cart and closing the app',
+  'blue-ticking messages for 6 hours then replying "sorry sota raha"',
+  'gully cricket self-proclaimed captain who blames the pitch or sun',
+  '10-minute voice notes that could have been a two-word text',
+  'selfie with 7 filters asking "natural lag raha hoon na?"',
+  'ordering extra biryani / chai and claiming "aaj mood nahi khane ka"',
+  'blaming ping/lag every time they lose in PUBG/FreeFire/Ludo',
+  'opening the fridge 5 times expecting new food to appear',
+  'studying only the night before exams with 4 cups of chai',
+  'typing for 3 minutes straight only to send "hmm" or "acha"',
+  'alarm set at 6:00, 6:05, 6:10, 6:15 and waking up at 11:30 AM',
+  'giving everyone relationship & life advice while single/clueless',
+  'forgetting why they walked into a room',
+  'screenshot hoarder whose gallery has 12,000 memes and zero space',
+  'acting busy like a CEO while scrolling reels for 5 hours',
+  'taking 40 minutes to pick a WhatsApp DP or bio',
+  'forgetting wallet/cash right when the chai bill arrives',
+  'using GPS on a familiar road and still taking the wrong turn',
+  'hairstyle fixing in every car side-mirror or shop window',
+  'appearing in group chat only when drama or giveaway starts',
+];
+
+let roastAngleBag: number[] = [];
+const recentRoastLines: string[] = [];
+
+function pickNextRoastAngle(): string {
+  if (roastAngleBag.length === 0) {
+    roastAngleBag = ROAST_ANGLES.map((_, idx) => idx);
+    for (let i = roastAngleBag.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [roastAngleBag[i], roastAngleBag[j]] = [roastAngleBag[j], roastAngleBag[i]];
+    }
+  }
+  const idx = roastAngleBag.pop() ?? 0;
+  return ROAST_ANGLES[idx];
+}
+
 export async function generatePlayfulRoast(targetName: string): Promise<string> {
-  return runGeminiTextTask(
-    'Write a short, witty, playful, lighthearted roast (2-3 sentences max) about the named friend for a WhatsApp group. Keep it clever, funny, and strictly friendly/non-abusive (no slurs, hate, profanity, or harassment).',
-    `Roast "${targetName}" playfully.`
-  );
+  const ai = getGeminiClient();
+  const angle = pickNextRoastAngle();
+  const avoidSnippet =
+    recentRoastLines.length > 0
+      ? `\nStrictly DO NOT repeat, reuse, or paraphrase any of these recent jokes:\n- ${recentRoastLines.slice(-12).join('\n- ')}`
+      : '';
+
+  const prompt = [
+    `Target friend: "${targetName}"`,
+    `Assigned comedy angle (MUST base the roast on this specific angle): ${angle}`,
+    `Write a fresh, punchy, hilarious 2-sentence playful roast in Roman Urdu / Desi WhatsApp group banter style (with 1-2 fitting emojis).`,
+    `Avoid cliché "slow Wi-Fi" or "slow reply" jokes unless the assigned angle explicitly mentions them.`,
+    avoidSnippet,
+  ].join('\n');
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    config: {
+      temperature: 1.15,
+      systemInstruction:
+        'You are a quick-witted WhatsApp group comedian fluent in Roman Urdu and English. Deliver sharp, relatable, clean, non-abusive playful roasts tailored to the assigned angle. Never use slurs, hate speech, profanity, or repeat generic clichés. Output ONLY the roast text without quotes or intro.',
+    },
+  });
+
+  const text = (response.text || '').trim();
+  if (!text) {
+    throw new Error('AI model returned an empty response.');
+  }
+
+  recentRoastLines.push(text.slice(0, 140));
+  if (recentRoastLines.length > 50) {
+    recentRoastLines.shift();
+  }
+  return text;
 }
 
 export async function generatePoetryReply(topicOrMood: string): Promise<string> {

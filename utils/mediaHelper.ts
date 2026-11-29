@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { Resvg } from '@resvg/resvg-js';
 import ffmpegStatic from 'ffmpeg-static';
 import {
   downloadContentFromMessage,
@@ -1105,13 +1106,104 @@ export function inspectWebpStickerBuffer(buffer: Buffer): WebpStickerInspection 
   return result;
 }
 
-function escapeAssText(raw: string): string {
+const WELCOME_SHAYARIS: Array<[string, string]> = [
+  [
+    'Mehfil mein aapke aane se roshni si chha gayi,',
+    'Khush-aamdeed hai aapko, har dil mein khushi sama gayi.',
+  ],
+  [
+    'Phoolon ki tarah muskurate raho is mehfil mein,',
+    'Aapka aana hamare group ki shaan aur badha gaya.',
+  ],
+  [
+    'Naye dost aur nayi yaadein saath laaye ho aap,',
+    'Dil ki gehraiyon se khush-aamdeed kehte hain hum aapko.',
+  ],
+  [
+    'Sitare bhi aaj kuch zyada chamak rahe hain,',
+    'Shayad is group mein ek naya dost shamil hua hai.',
+  ],
+  [
+    'Aapke qadam pade toh mehfil aur haseen ho gayi,',
+    'Khush raho hamesha, yeh dua hamari yaqeen ho gayi.',
+  ],
+  [
+    'Har mulaqat ek khoobsurat kahani ban jaati hai,',
+    'Aap jaise logon se hi toh group ki mehfil sajti hai.',
+  ],
+  [
+    'Khushbu ki tarah fail jaaye aapka naam yahan,',
+    'Dosti aur mohabbat ka mile har paigham yahan.',
+  ],
+  [
+    'Aaj phir bahar aayi hai is mehfil ke aangan mein,',
+    'Dil se swagat hai aapka hamari dosti ke chaman mein.',
+  ],
+  [
+    'Muskurahat aapki sada yunhi barkarar rahe,',
+    'Is group mein har pal khushiyon ki bahar rahe.',
+  ],
+  [
+    'Door se aaye ho par dil ke paas lagte ho,',
+    'Is pyare se group ke aap sabse khaas lagte ho.',
+  ],
+  [
+    'Chaman mein ek naya phool aaj phir khil gaya,',
+    'Humein apni mehfil mein ek aur pyara dost mil gaya.',
+  ],
+  [
+    'Baaton mein mithaas aur dil mein pyaar rakhte hain,',
+    'Naye mehmaan ka hum dil se istaqbaal karte hain.',
+  ],
+];
+
+let welcomeShayariCursor = Math.floor(Math.random() * WELCOME_SHAYARIS.length);
+
+export function pickWelcomeShayari(customText?: string): { line1: string; line2: string; text: string } {
+  const cleaned = String(customText || '').trim();
+  if (cleaned) {
+    const parts = cleaned
+      .split(/\r?\n|\s+\|\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      return {
+        line1: parts[0],
+        line2: parts.slice(1).join(' '),
+        text: `${parts[0]}\n${parts.slice(1).join(' ')}`,
+      };
+    }
+    const mid = Math.ceil(cleaned.length / 2);
+    const splitAt = cleaned.indexOf(' ', mid);
+    if (cleaned.length > 52 && splitAt > 15) {
+      const l1 = cleaned.slice(0, splitAt).trim();
+      const l2 = cleaned.slice(splitAt).trim();
+      return { line1: l1, line2: l2, text: `${l1}\n${l2}` };
+    }
+    return { line1: cleaned, line2: '', text: cleaned };
+  }
+
+  welcomeShayariCursor = (welcomeShayariCursor + 1) % WELCOME_SHAYARIS.length;
+  const [line1, line2] = WELCOME_SHAYARIS[welcomeShayariCursor];
+  return { line1, line2, text: `${line1}\n${line2}` };
+}
+
+function sanitizeSvgText(raw: string): string {
   return raw
-    .replace(/\\/g, '/')
-    .replace(/\{/g, '(')
-    .replace(/\}/g, ')')
+    .replace(/[\u{10000}-\u{10FFFF}]/gu, '')
+    .replace(/[\u2600-\u27BF\uFE00-\uFE0F\u200D]/g, '')
     .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
+}
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
 }
 
 function computeInitials(name: string, phone: string): string {
@@ -1133,122 +1225,178 @@ function computeInitials(name: string, phone: string): string {
   return digits.slice(-2) || 'FK';
 }
 
+function resolveBundledWelcomeFonts(): string[] {
+  const fontDir = path.resolve(process.cwd(), 'assets/fonts');
+  const candidates = [
+    path.join(fontDir, 'NotoSans-Regular.ttf'),
+    path.join(fontDir, 'NotoSans-Bold.ttf'),
+    path.join(fontDir, 'NotoSans-BoldItalic.ttf'),
+  ];
+  return candidates.filter((p) => fs.existsSync(p));
+}
+
+async function normalizeAvatarToPngDataUri(rawBuffer?: Buffer | null): Promise<string | null> {
+  if (!rawBuffer || rawBuffer.length < 16) return null;
+
+  const isPng =
+    rawBuffer[0] === 0x89 &&
+    rawBuffer[1] === 0x50 &&
+    rawBuffer[2] === 0x4e &&
+    rawBuffer[3] === 0x47;
+  if (isPng) {
+    return `data:image/png;base64,${rawBuffer.toString('base64')}`;
+  }
+
+  const isJpeg = rawBuffer[0] === 0xff && rawBuffer[1] === 0xd8 && rawBuffer[2] === 0xff;
+  if (isJpeg) {
+    return `data:image/jpeg;base64,${rawBuffer.toString('base64')}`;
+  }
+
+  // Convert WebP or other image formats via ffmpeg-static into crisp square PNG
+  if (await isFfmpegAvailable()) {
+    const tmpDir = os.tmpdir();
+    const id = `fkmd_av_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const inPath = path.join(tmpDir, `${id}.img`);
+    const outPath = path.join(tmpDir, `${id}.png`);
+    try {
+      await fs.promises.writeFile(inPath, rawBuffer);
+      await execFileAsync(
+        resolveFfmpegBin(),
+        [
+          '-y',
+          '-i', inPath,
+          '-vf', 'scale=260:260:force_original_aspect_ratio=increase,crop=260:260',
+          '-frames:v', '1',
+          outPath,
+        ],
+        { timeout: 10000 }
+      );
+      const pngBuf = await fs.promises.readFile(outPath);
+      if (pngBuf.length > 0) {
+        return `data:image/png;base64,${pngBuf.toString('base64')}`;
+      }
+    } catch {
+      // Ignore malformed avatar image and fall back to initials avatar
+    } finally {
+      await Promise.all([
+        fs.promises.unlink(inPath).catch(() => {}),
+        fs.promises.unlink(outPath).catch(() => {}),
+      ]);
+    }
+  }
+
+  return null;
+}
+
 export async function generateWelcomeImageCard(params: {
   memberName: string;
   memberNumber: string;
   groupName: string;
   memberCount: number;
   avatarBuffer?: Buffer | null;
+  groupAvatarBuffer?: Buffer | null;
+  shayari?: string;
   botName?: string;
 }): Promise<Buffer> {
-  const hasFfmpeg = await isFfmpegAvailable();
-  if (!hasFfmpeg) {
-    throw new Error('FFmpeg is required to generate welcome image cards.');
-  }
-
-  const bin = resolveFfmpegBin();
-  const tmpDir = os.tmpdir();
-  const id = `fkmd_wlc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const avatarPath = path.join(tmpDir, `${id}_av.jpg`);
-  const assPath = path.join(tmpDir, `${id}.ass`);
-  const outPath = path.join(tmpDir, `${id}.png`);
-
-  const safeMemberName = escapeAssText(params.memberName || 'New Member').slice(0, 28) || 'New Member';
   const cleanDigits = params.memberNumber.replace(/\D/g, '');
-  const safeNumber = cleanDigits ? `+${cleanDigits}` : escapeAssText(params.memberNumber || '');
-  const safeGroup = escapeAssText(params.groupName || 'WhatsApp Group').slice(0, 34) || 'WhatsApp Group';
-  const safeBot = escapeAssText(params.botName || 'FADI KING MD').slice(0, 24) || 'FADI KING MD';
-  const countLine = escapeAssText(`Member #${Math.max(1, params.memberCount)}  •  ${safeBot}`);
-  const initials = escapeAssText(computeInitials(params.memberName, params.memberNumber));
+  const rawNameClean = sanitizeSvgText(params.memberName || '');
+  const safeMemberName = (rawNameClean || (cleanDigits ? `+${cleanDigits}` : 'New Member')).slice(0, 26);
+  const safeNumber = cleanDigits ? `+${cleanDigits}` : sanitizeSvgText(params.memberNumber || 'WhatsApp Member');
+  const safeGroup = (sanitizeSvgText(params.groupName || '') || 'WhatsApp Group').slice(0, 32);
+  const safeBot = (sanitizeSvgText(params.botName || '') || 'FADI KING MD').slice(0, 24);
+  const initials = computeInitials(safeMemberName, cleanDigits || params.memberNumber);
+  const shayari = pickWelcomeShayari(params.shayari);
 
-  const renderWithAvatar = async (useAvatarFile: boolean): Promise<Buffer> => {
-    const assEvents = [
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Badge,,0,0,0,,{\\pos(355,75)}WELCOME TO THE GROUP`,
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Name,,0,0,0,,{\\pos(355,155)}${safeMemberName}`,
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Sub,,0,0,0,,{\\pos(355,222)}${safeNumber}`,
-      `Dialogue: 0,0:00:00.00,0:00:05.00,GroupLine,,0,0,0,,{\\pos(355,295)}Group: ${safeGroup}`,
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Footer,,0,0,0,,{\\pos(355,355)}${countLine}`,
-      ...(!useAvatarFile
-        ? [`Dialogue: 0,0:00:00.00,0:00:05.00,Initials,,0,0,0,,{\\pos(185,230)}${initials}`]
-        : []),
-    ];
-
-    const assContent = `[Script Info]
-ScriptType: v4.00+
-PlayResX: 1000
-PlayResY: 460
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Badge,DejaVu Sans,24,&H0081B910,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,2,0,1,0,0,7,10,10,10,1
-Style: Name,DejaVu Sans,46,&H00FFFFFF,&H000000FF,&H000A1410,&H00000000,1,0,0,0,100,100,0,0,1,2,0,7,10,10,10,1
-Style: Sub,DejaVu Sans,28,&H000B9EF5,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,7,10,10,10,1
-Style: GroupLine,DejaVu Sans,26,&H00E2E8F0,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,10,10,10,1
-Style: Footer,DejaVu Sans,22,&H0094A3B8,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,10,10,10,1
-Style: Initials,DejaVu Sans,84,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,10,10,10,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-${assEvents.join('\n')}
-`;
-    await fs.promises.writeFile(assPath, assContent, 'utf8');
-
-    const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-    const baseFilter =
-      `[0:v]drawbox=x=24:y=24:w=952:h=412:color=#0e201a@0.98:t=fill,` +
-      `drawbox=x=24:y=24:w=952:h=412:color=#10b981@0.65:t=3,` +
-      `drawbox=x=32:y=32:w=936:h=396:color=#f59e0b@0.32:t=1,` +
-      `drawbox=x=355:y=118:w=560:h=3:color=#10b981@0.85:t=fill[bg]`;
-
-    const avatarFilter = useAvatarFile
-      ? `[1:v]scale=240:240:force_original_aspect_ratio=increase,crop=240:240,format=rgba,` +
-        `geq=r='if(lte(hypot(X-120,Y-120),110),r(X,Y),16)':` +
-        `g='if(lte(hypot(X-120,Y-120),110),g(X,Y),185)':` +
-        `b='if(lte(hypot(X-120,Y-120),110),b(X,Y),129)':` +
-        `a='if(lte(hypot(X-120,Y-120),118),255,0)'[av]`
-      : `[1:v]format=rgba,` +
-        `geq=r='if(lte(hypot(X-120,Y-120),110),17,16)':` +
-        `g='if(lte(hypot(X-120,Y-120),110),62,185)':` +
-        `b='if(lte(hypot(X-120,Y-120),110),46,129)':` +
-        `a='if(lte(hypot(X-120,Y-120),118),255,0)'[av]`;
-
-    const filterComplex = `${baseFilter};${avatarFilter};[bg][av]overlay=65:110,ass='${escapedAss}'[out]`;
-
-    const args = [
-      '-y',
-      '-f', 'lavfi', '-i', 'color=c=#07130f:s=1000x460:d=1',
-      ...(useAvatarFile
-        ? ['-i', avatarPath]
-        : ['-f', 'lavfi', '-i', 'color=c=#113e2e:s=240x240:d=1']),
-      '-filter_complex', filterComplex,
-      '-map', '[out]',
-      '-update', '1',
-      '-frames:v', '1',
-      outPath,
-    ];
-
-    await execFileAsync(bin, args, { timeout: 25000 });
-    return fs.promises.readFile(outPath);
-  };
-
-  try {
-    const hasAvatar = Boolean(params.avatarBuffer && params.avatarBuffer.length > 0);
-    if (hasAvatar) {
-      await fs.promises.writeFile(avatarPath, params.avatarBuffer!);
-      try {
-        return await renderWithAvatar(true);
-      } catch {
-        // Fallback to clean initials card if avatar buffer is malformed/unsupported
-      }
-    }
-    return await renderWithAvatar(false);
-  } finally {
-    await Promise.all([
-      fs.promises.unlink(avatarPath).catch(() => {}),
-      fs.promises.unlink(assPath).catch(() => {}),
-      fs.promises.unlink(outPath).catch(() => {}),
-    ]);
+  let avatarDataUri = await normalizeAvatarToPngDataUri(params.avatarBuffer);
+  if (!avatarDataUri && params.groupAvatarBuffer) {
+    avatarDataUri = await normalizeAvatarToPngDataUri(params.groupAvatarBuffer);
   }
+
+  const nameFontSize = safeMemberName.length > 20 ? 36 : safeMemberName.length > 14 ? 42 : 46;
+  const groupFontSize = safeGroup.length > 24 ? 22 : 25;
+  const line1Clean = sanitizeSvgText(shayari.line1).slice(0, 68);
+  const line2Clean = sanitizeSvgText(shayari.line2).slice(0, 68);
+  const memberBadge = `MEMBER #${Math.max(1, params.memberCount)}`;
+
+  const avatarMarkup = avatarDataUri
+    ? `<image href="${avatarDataUri}" x="66" y="106" width="228" height="228" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)" />`
+    : `<circle cx="180" cy="220" r="114" fill="url(#avatarFallbackGrad)" />
+       <text x="180" y="246" text-anchor="middle" font-family="Noto Sans" font-weight="700" font-size="82" fill="#f8fafc">${escapeXml(initials)}</text>`;
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="560" viewBox="0 0 1000 560">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#05120d"/>
+      <stop offset="55%" stop-color="#0a241b"/>
+      <stop offset="100%" stop-color="#071813"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b221a" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#071611" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="50%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="avatarFallbackGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f766e"/>
+      <stop offset="100%" stop-color="#065f46"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="65%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="avatarClip">
+      <circle cx="180" cy="220" r="114"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1000" height="560" fill="url(#bgGrad)"/>
+  <circle cx="160" cy="110" r="190" fill="#10b981" fill-opacity="0.08"/>
+  <circle cx="880" cy="450" r="210" fill="#f59e0b" fill-opacity="0.07"/>
+
+  <rect x="24" y="24" width="952" height="512" rx="22" fill="url(#cardGrad)" stroke="#10b981" stroke-opacity="0.72" stroke-width="2.5"/>
+  <rect x="34" y="34" width="932" height="492" rx="16" fill="none" stroke="#f59e0b" stroke-opacity="0.32" stroke-width="1"/>
+
+  <circle cx="180" cy="220" r="124" fill="#06140f" stroke="url(#ringGrad)" stroke-width="6"/>
+  <circle cx="180" cy="220" r="116" fill="none" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.5"/>
+  ${avatarMarkup}
+
+  <rect x="342" y="60" width="278" height="34" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="481" y="83" text-anchor="middle" font-family="Noto Sans" font-weight="700" font-size="16" letter-spacing="1.8" fill="#34d399">WELCOME TO THE GROUP</text>
+
+  <rect x="760" y="60" width="180" height="34" rx="8" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="850" y="83" text-anchor="middle" font-family="Noto Sans" font-weight="700" font-size="15" letter-spacing="1.2" fill="#fbbf24">${escapeXml(memberBadge)}</text>
+
+  <rect x="342" y="108" width="598" height="3" rx="1.5" fill="url(#accentLine)"/>
+
+  <text x="342" y="168" font-family="Noto Sans" font-weight="700" font-size="${nameFontSize}" fill="#ffffff">${escapeXml(safeMemberName)}</text>
+  <text x="342" y="218" font-family="Noto Sans" font-weight="700" font-size="27" fill="#fbbf24">${escapeXml(safeNumber)}</text>
+
+  <text x="342" y="268" font-family="Noto Sans" font-weight="400" font-size="${groupFontSize}" fill="#94a3b8">Group: <tspan font-weight="700" fill="#e2e8f0">${escapeXml(safeGroup)}</tspan></text>
+  <text x="342" y="308" font-family="Noto Sans" font-weight="400" font-size="19" fill="#6ee7b7">${escapeXml(safeBot.toUpperCase())}  |  OFFICIAL WELCOME CARD</text>
+
+  <rect x="60" y="368" width="880" height="134" rx="14" fill="#06140f" fill-opacity="0.88" stroke="#10b981" stroke-opacity="0.38" stroke-width="1.2"/>
+  <rect x="60" y="368" width="6" height="134" rx="3" fill="#f59e0b"/>
+  <text x="86" y="398" font-family="Noto Sans" font-weight="700" font-size="14" letter-spacing="1.8" fill="#fbbf24">WELCOME SHAYARI</text>
+  <text x="86" y="438" font-family="Noto Sans" font-weight="700" font-style="italic" font-size="22" fill="#f8fafc">${escapeXml(line1Clean)}</text>
+  ${line2Clean ? `<text x="86" y="474" font-family="Noto Sans" font-weight="700" font-style="italic" font-size="22" fill="#a7f3d0">${escapeXml(line2Clean)}</text>` : ''}
+</svg>`;
+
+  const fontFiles = resolveBundledWelcomeFonts();
+  const resvg = new Resvg(svg, {
+    fitTo: { mode: 'width', value: 1000 },
+    font: {
+      fontFiles,
+      loadSystemFonts: fontFiles.length === 0,
+      defaultFontFamily: 'Noto Sans',
+    },
+  });
+
+  const rendered = resvg.render();
+  return Buffer.from(rendered.asPng());
 }
 
 export interface ParsedPayMessageInput {

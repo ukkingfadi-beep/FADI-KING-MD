@@ -43,7 +43,135 @@ import {
   syncGroupAdminSnapshot,
 } from './group.ts';
 
-const AUTO_REACT_EMOJIS = ['❤️', '🔥', '👍', '😂', '😮', '✨', '💯', '🤩', '👏', '🥳'];
+const DEFAULT_FALLBACK_REACTS = ['👍', '✨', '👌', '💯'];
+
+const TEXT_REACT_RULES: Array<{ pattern: RegExp; emoji: string }> = [
+  {
+    pattern:
+      /\b(salam|assalam\w*|walaikum\w*|mashallah|inshallah|alhamdulillah|subhanallah|astaghfirullah|jazakallah|ameen|allah|dua|namaz|jumma\w*|eid\s*mubarak|ramzan|ramadan|naat|madina|bismillah)\b/i,
+    emoji: '🤲',
+  },
+  {
+    pattern: /(\b(haha+|hehe+|hihi+|lmao|lmfao|rofl|lolz?|mazak|funny|joke|latifa|chutkula)\b|😂|🤣)/i,
+    emoji: '😂',
+  },
+  {
+    pattern:
+      /(\b(love\s*you|i\s*love|pyar|pyaar|ishq|mohabbat|dil|jaan|janu|habibi|shayari|ghazal|miss\s*you|miss\s*u|sweetheart)\b|❤️|💖|💕|😍|🥰|😘|💘)/i,
+    emoji: '❤️',
+  },
+  {
+    pattern:
+      /(\b(sad|dukh|udaas|udas|dard|rona|ro\s*raha|cry|crying|sorry|maaf|maafi|broken|heartbroken|afsos|miss\s*kr|akela)\b|😭|😢|🥺|💔|😔)/i,
+    emoji: '🥺',
+  },
+  {
+    pattern:
+      /(\b(congrat\w*|mubarak\w*|birthday|bday|hbd|anniversary|party|celebrat\w*|jeeta|jeet\s*gaya|winner|passed|graduat\w*)\b|🎉|🥳|🎂|🎈)/i,
+    emoji: '🎉',
+  },
+  {
+    pattern:
+      /(\b(gussa|angry|bakwas|shut\s*up|chup\s*kar|pagal|bewakoof|hate|irritat\w*|bkwas)\b|😤|😡|🤬)/i,
+    emoji: '😤',
+  },
+  {
+    pattern:
+      /(\b(thank\s*you|thanks|thanku|thnx|ty|shukriya|mehrbani|jazak|wah|kamaal|kamal|amazing|awesome|zabardast|superb|mast|fantastic|brilliant|legend|king|pro|best|great|excellent|nice|good\s*job|well\s*done)\b|🔥|👑|💯|👏)/i,
+    emoji: '🔥',
+  },
+  {
+    pattern:
+      /(\b(cricket|match|psl|ipl|world\s*cup|babar|kohli|rizwan|shaheen|six|wicket|goal|football|pubg|free\s*fire|freefire|bgmi|ludo|gaming|clutch|booyah)\b|🏏|⚽|🎮|🏆)/i,
+    emoji: '🏆',
+  },
+  {
+    pattern:
+      /(\b(chai|tea|coffee|biryani|pizza|burger|shawarma|karahi|khana|dinner|lunch|nashta|breakfast|samosa|pakora|ice\s*cream|mango|food)\b|☕|🍛|🍕|🍔)/i,
+    emoji: '☕',
+  },
+  {
+    pattern: /(\b(good\s*morning|morning|subah\s*bakhair|gm)\b|☀️|🌅)/i,
+    emoji: '☀️',
+  },
+  {
+    pattern: /(\b(good\s*night|night|shab\s*bakhair|gn|so\s*raha|neend|sleep|sone\s*chala)\b|😴|🌙|🛌)/i,
+    emoji: '🌙',
+  },
+  {
+    pattern:
+      /(\b(paisa|paise|money|cash|jazzcash|easypaisa|sadapay|nayapay|bank|salary|profit|dollar|usd|pkr|crypto|btc|usdt)\b|💰|💵)/i,
+    emoji: '💰',
+  },
+  {
+    pattern: /(\b(hello|hi|hey|helo|hy|how\s*are\s*you|kya\s*haal|theek\s*ho|kaisa\s*hai|kese\s*ho|kesy\s*ho|kya\s*chal)\b|👋)/i,
+    emoji: '👋',
+  },
+  {
+    pattern: /\b(song|music|naat|qawwali|mp3|audio|play|singer|album|lyrics)\b|🎵|🎶/i,
+    emoji: '🎵',
+  },
+];
+
+const MIRRORABLE_EMOJIS = ['👍', '👏', '🤩', '🙌', '✨', '😎', '🤯', '🫡', '👌', '🤝', '🫶', '💥', '🌟'];
+
+export function pickContextAutoReactEmoji(msg: WAMessage, body: string): string {
+  const trimmed = body.trim();
+  const unwrapped = unwrapMessage(msg.message);
+
+  // 1. Check explicit command invocation
+  if (/^[./!]\s*[a-z0-9]/i.test(trimmed)) {
+    return '⚡';
+  }
+
+  // 2. Analyze text / caption semantics first so captioned media gets mood-accurate reactions
+  if (trimmed) {
+    for (const rule of TEXT_REACT_RULES) {
+      if (rule.pattern.test(trimmed)) {
+        return rule.emoji;
+      }
+    }
+
+    if (
+      /\?$/.test(trimmed) ||
+      /\b(what|why|how|when|where|who|kya|kaise|kesy|kyun|kahan|kab|kaun|help|madad|batao)\b/i.test(
+        trimmed
+      )
+    ) {
+      return '🤔';
+    }
+
+    if (/https?:\/\/|chat\.whatsapp\.com|wa\.me\/|youtu\.be\/|tiktok\.com|instagram\.com/i.test(trimmed)) {
+      return '🔗';
+    }
+
+    for (const em of MIRRORABLE_EMOJIS) {
+      if (trimmed.includes(em)) {
+        return em;
+      }
+    }
+  }
+
+  // 3. Match non-text / media message types cleanly
+  if (unwrapped?.stickerMessage) return '🎭';
+  if (unwrapped?.audioMessage) return unwrapped.audioMessage.ptt ? '🎙️' : '🎵';
+  if (unwrapped?.videoMessage || unwrapped?.ptvMessage) return '🎬';
+  if (unwrapped?.imageMessage) return '📸';
+  if (unwrapped?.documentMessage) return '📄';
+  if (
+    unwrapped?.pollCreationMessage ||
+    unwrapped?.pollCreationMessageV2 ||
+    unwrapped?.pollCreationMessageV3
+  ) {
+    return '📊';
+  }
+  if (unwrapped?.contactMessage || unwrapped?.contactsArrayMessage) return '📇';
+  if (unwrapped?.locationMessage || unwrapped?.liveLocationMessage) return '📍';
+
+  // 4. Consistent natural reaction for plain conversational text
+  const seed = trimmed.length + (trimmed.charCodeAt(0) || 0);
+  return DEFAULT_FALLBACK_REACTS[seed % DEFAULT_FALLBACK_REACTS.length];
+}
 
 const processedMsgIds = new Set<string>();
 const afkNoticeCooldown = new Map<string, number>();
@@ -242,7 +370,7 @@ export async function handleIncomingMessage(
       msg.key.id &&
       (cfg.mode !== 'self' || isOwner)
     ) {
-      const emoji = AUTO_REACT_EMOJIS[Math.floor(Math.random() * AUTO_REACT_EMOJIS.length)];
+      const emoji = pickContextAutoReactEmoji(msg, body);
       void sock
         .sendMessage(chatId, {
           react: {
@@ -615,7 +743,10 @@ export async function handleIncomingMessage(
     try {
       const explicitDelayMs = Math.min(Math.max(0, cmdTiming.delaySeconds), 60) * 1000;
       const humanPaceMs =
-        command.name !== 'multimessage' && cfg.humanDelayEnabled && cfg.humanDelayMaxMs > 0
+        command.name !== 'multimsg' &&
+        command.name !== 'multimessage' &&
+        cfg.humanDelayEnabled &&
+        cfg.humanDelayMaxMs > 0
           ? getRandomDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs)
           : 0;
       const waitMs = Math.max(explicitDelayMs, humanPaceMs);

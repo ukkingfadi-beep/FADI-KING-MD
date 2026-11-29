@@ -17,7 +17,11 @@ import {
   unwrapMessage,
 } from '../utils/jidHelper.ts';
 import { logger } from '../utils/logger.ts';
-import { generateWelcomeImageCard, sendEncryptedPayMessage } from '../utils/mediaHelper.ts';
+import {
+  generateWelcomeImageCard,
+  pickWelcomeShayari,
+  sendEncryptedPayMessage,
+} from '../utils/mediaHelper.ts';
 import { vipStore } from '../utils/vipStore.ts';
 
 const LINK_REGEX =
@@ -932,27 +936,32 @@ async function processGroupParticipantsUpdate(
 
       if (update.action === 'add' && groupCfg.welcomeImg) {
         try {
-          let avatarBuf: Buffer | null = null;
-          const ppCandidates = Array.from(new Set([rawJid, targetDm].filter(Boolean)));
-          for (const jidCandidate of ppCandidates) {
-            let ppUrl: string | undefined;
-            try {
-              ppUrl = await sock.profilePictureUrl(jidCandidate, 'image');
-            } catch {
-              ppUrl = await sock.profilePictureUrl(jidCandidate, 'preview').catch(() => undefined);
-            }
-            if (ppUrl) {
+          const fetchAvatarBuffer = async (jidsToTry: string[]): Promise<Buffer | null> => {
+            for (const jidCandidate of jidsToTry) {
+              let ppUrl: string | undefined;
               try {
-                const res = await fetch(ppUrl, { signal: AbortSignal.timeout(8000) });
-                if (res.ok) {
-                  avatarBuf = Buffer.from(await res.arrayBuffer());
-                  if (avatarBuf.length > 0) break;
-                }
+                ppUrl = await sock.profilePictureUrl(jidCandidate, 'image');
               } catch {
-                avatarBuf = null;
+                ppUrl = await sock.profilePictureUrl(jidCandidate, 'preview').catch(() => undefined);
+              }
+              if (ppUrl) {
+                try {
+                  const res = await fetch(ppUrl, { signal: AbortSignal.timeout(8000) });
+                  if (res.ok) {
+                    const buf = Buffer.from(await res.arrayBuffer());
+                    if (buf.length > 0) return buf;
+                  }
+                } catch {
+                  // Try next candidate
+                }
               }
             }
-          }
+            return null;
+          };
+
+          const ppCandidates = Array.from(new Set([targetDm, rawJid].filter(Boolean)));
+          const avatarBuf = await fetchAvatarBuffer(ppCandidates);
+          const groupAvatarBuf = !avatarBuf ? await fetchAvatarBuffer([groupId]) : null;
 
           const notifyName = (pObj as { notify?: string }).notify;
           const memberName =
@@ -961,18 +970,27 @@ async function processGroupParticipantsUpdate(
             lookupKnownUserName(targetDm) ||
             (num ? `+${num}` : 'New Member');
 
+          const shayari = pickWelcomeShayari();
           const cardBuffer = await generateWelcomeImageCard({
             memberName,
             memberNumber: num || mentionUser,
             groupName,
             memberCount,
             avatarBuffer: avatarBuf,
+            groupAvatarBuffer: groupAvatarBuf,
+            shayari: shayari.text,
             botName: cfg.botName || 'FADI KING MD',
           });
 
           const captionText = customWelcomeTpl
-            ? formatMemberTemplate(customWelcomeTpl, mentionTag, groupName, memberCount)
-            : `🎉 *Welcome @${mentionUser || num} to ${groupName}!*\n• Member #${memberCount}`;
+            ? `${formatMemberTemplate(customWelcomeTpl, mentionTag, groupName, memberCount)}\n\n✨ _${shayari.line1}_\n_${shayari.line2}_`
+            : [
+                `🎉 *Welcome @${mentionUser || num} to ${groupName}!*`,
+                `• Name: *${memberName}* | Member #${memberCount}`,
+                ``,
+                `✨ _${shayari.line1}_`,
+                ...(shayari.line2 ? [`_${shayari.line2}_`] : []),
+              ].join('\n');
 
           await sock
             .sendMessage(groupId, {

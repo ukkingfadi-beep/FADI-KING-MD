@@ -423,17 +423,17 @@ export const ownerCommands: BotCommand[] = [
     },
   },
   {
-    name: 'autostatus',
-    aliases: ['statusseen', 'autoviewstatus', 'autosview'],
+    name: 'autoview',
+    aliases: ['autostatus', 'statusseen', 'autoviewstatus', 'autosview'],
     category: 'owner',
     description: 'WhatsApp statuses ko automatic seen/view karne ka toggle',
-    usage: 'autostatus <on|off>',
+    usage: 'autoview <on|off>',
     ownerOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const cfg = loadConfig();
       if (arg !== 'on' && arg !== 'off') {
-        const msg = `Auto-Status Seen is currently *${cfg.autoStatusSeen ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autostatus on\` or \`${ctx.prefix}autostatus off\``;
+        const msg = `Auto-Status Seen is currently *${cfg.autoStatusSeen ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autoview on\` or \`${ctx.prefix}autoview off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -444,17 +444,17 @@ export const ownerCommands: BotCommand[] = [
     },
   },
   {
-    name: 'autotyping',
-    aliases: ['typing'],
+    name: 'autotype',
+    aliases: ['autotyping', 'typing'],
     category: 'owner',
     description: 'Har incoming message par automatic typing... show karne ka toggle',
-    usage: 'autotyping <on|off>',
+    usage: 'autotype <on|off>',
     ownerOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const cfg = loadConfig();
       if (arg !== 'on' && arg !== 'off') {
-        const msg = `Auto-Typing is currently *${cfg.autoTyping ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autotyping on\` or \`${ctx.prefix}autotyping off\``;
+        const msg = `Auto-Typing is currently *${cfg.autoTyping ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autotype on\` or \`${ctx.prefix}autotype off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -465,17 +465,17 @@ export const ownerCommands: BotCommand[] = [
     },
   },
   {
-    name: 'autorecord',
-    aliases: ['autorecording', 'recording'],
+    name: 'autorec',
+    aliases: ['autorecord', 'autorecording', 'recording'],
     category: 'owner',
     description: 'Har incoming message par automatic recording audio... show karne ka toggle',
-    usage: 'autorecord <on|off>',
+    usage: 'autorec <on|off>',
     ownerOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const cfg = loadConfig();
       if (arg !== 'on' && arg !== 'off') {
-        const msg = `Auto-Recording is currently *${cfg.autoRecording ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autorecord on\` or \`${ctx.prefix}autorecord off\``;
+        const msg = `Auto-Recording is currently *${cfg.autoRecording ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autorec on\` or \`${ctx.prefix}autorec off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -549,21 +549,21 @@ export const ownerCommands: BotCommand[] = [
   },
   {
     name: 'autoreact',
-    aliases: ['reactauto'],
+    aliases: ['reactauto', 'smartreact'],
     category: 'owner',
-    description: 'Har incoming message par automatic emoji reaction on/off kare',
+    description: 'All-in-One Smart Auto-React: message ke mood aur media ke hisab se exact emoji reaction lagaye',
     usage: 'autoreact <on|off>',
     ownerOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const cfg = loadConfig();
       if (arg !== 'on' && arg !== 'off') {
-        const msg = `Auto-React is currently *${cfg.autoReact ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autoreact on\` or \`${ctx.prefix}autoreact off\``;
+        const msg = `All-in-One Smart Auto-React is currently *${cfg.autoReact ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}autoreact on\` or \`${ctx.prefix}autoreact off\``;
         await ctx.reply(msg);
         return msg;
       }
       saveConfig({ autoReact: arg === 'on' });
-      const msg = `Auto-React turned *${arg.toUpperCase()}*${cfg.singleTick && arg === 'on' ? ' (Note: paused while Single Tick Shield is ON)' : ''}.`;
+      const msg = `All-in-One Smart Auto-React turned *${arg.toUpperCase()}*${arg === 'on' ? ' (reactions now match message mood, salam/dua, funny, love, sad, questions, links & media)' : ''}${cfg.singleTick && arg === 'on' ? ' — Note: paused while 1-Tick Shield is ON' : ''}.`;
       await ctx.reply(msg);
       return msg;
     },
@@ -656,17 +656,17 @@ export const ownerCommands: BotCommand[] = [
     },
   },
   {
-    name: 'singletick',
-    aliases: ['stickshield', 'ghosttick'],
+    name: '1tick',
+    aliases: ['singletick', 'stickshield', 'ghosttick'],
     category: 'owner',
     description: 'Single Tick Shield on/off kare (read receipts aur online presence suppress kare)',
-    usage: 'singletick <on|off>',
+    usage: '1tick <on|off>',
     ownerOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const cfg = loadConfig();
       if (arg !== 'on' && arg !== 'off') {
-        const msg = `Single Tick Shield is currently *${cfg.singleTick ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}singletick on\` or \`${ctx.prefix}singletick off\``;
+        const msg = `Single Tick Shield is currently *${cfg.singleTick ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}1tick on\` or \`${ctx.prefix}1tick off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -700,17 +700,17 @@ export const ownerCommands: BotCommand[] = [
     },
   },
   {
-    name: 'alwaysonline',
-    aliases: ['onlinealways', 'keepavailable'],
+    name: 'online',
+    aliases: ['alwaysonline', 'onlinealways', 'keepavailable'],
     category: 'owner',
     description: 'Bot WhatsApp account ko hamesha Online (available) rakhne ka persistent toggle',
-    usage: 'alwaysonline <on|off>',
+    usage: 'online <on|off>',
     ownerOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const cfg = loadConfig();
       if (arg !== 'on' && arg !== 'off') {
-        const msg = `Always Online is currently *${cfg.alwaysOnline ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}alwaysonline on\` or \`${ctx.prefix}alwaysonline off\``;
+        const msg = `Always Online is currently *${cfg.alwaysOnline ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}online on\` or \`${ctx.prefix}online off\``;
         await ctx.reply(msg);
         return msg;
       }

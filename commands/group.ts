@@ -771,11 +771,11 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'antimention',
-    aliases: ['antistatusmention', 'mentionstatus', 'antistatus'],
+    name: 'antitag',
+    aliases: ['antimention', 'antistatusmention', 'mentionstatus', 'antistatus'],
     category: 'group',
     description: 'Group mein status mention karne walon ke messages auto-delete kare (ON/OFF)',
-    usage: 'antimention <on|off|global on|global off>',
+    usage: 'antitag <on|off|global on|global off>',
     execute: async (ctx) => {
       const sub = ctx.args[0]?.toLowerCase();
       const val = ctx.args[1]?.toLowerCase();
@@ -788,7 +788,7 @@ export const groupCommands: BotCommand[] = [
         }
         if (val !== 'on' && val !== 'off') {
           const current = loadConfig().antiStatusMentionGlobal;
-          const msg = `Global Anti-Mention Status is currently *${current ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}antimention global on\` or \`off\``;
+          const msg = `Global Anti-Mention Status is currently *${current ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}antitag global on\` or \`off\``;
           await ctx.reply(msg);
           return msg;
         }
@@ -799,14 +799,14 @@ export const groupCommands: BotCommand[] = [
       }
 
       if (!ctx.isGroup && !ctx.isSimulated) {
-        const msg = `Use \`${ctx.prefix}antimention on\` / \`off\` inside a group, or \`${ctx.prefix}antimention global on\`.`;
+        const msg = `Use \`${ctx.prefix}antitag on\` / \`off\` inside a group, or \`${ctx.prefix}antitag global on\`.`;
         await ctx.reply(msg);
         return msg;
       }
 
       if (sub !== 'on' && sub !== 'off') {
         const current = vipStore.getGroupConfig(ctx.chatId).antiStatusMention;
-        const msg = `Anti-Mention Status is currently *${current ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}antimention on\` or \`${ctx.prefix}antimention off\``;
+        const msg = `Anti-Mention Status is currently *${current ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}antitag on\` or \`${ctx.prefix}antitag off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -833,11 +833,11 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'bansticker',
-    aliases: ['blocksticker', 'unbansticker', 'banmedia'],
+    name: 'banstick',
+    aliases: ['bansticker', 'blocksticker', 'unbansticker', 'unbanstick', 'banmedia'],
     category: 'group',
     description: 'Kisi ghatiya sticker, photo ya video par reply karke database mein ban kare',
-    usage: 'bansticker [list|unban]',
+    usage: 'banstick [list|unban]',
     execute: async (ctx) => {
       if (ctx.args[0]?.toLowerCase() === 'list') {
         const count = vipStore.listBannedStickers().length;
@@ -859,7 +859,7 @@ export const groupCommands: BotCommand[] = [
       }
 
       if (!ctx.msg || ctx.isSimulated) {
-        const msg = `Reply to any bad sticker, photo, or video with \`${ctx.prefix}bansticker\` to block it across Anti-Scam groups.`;
+        const msg = `Reply to any bad sticker, photo, or video with \`${ctx.prefix}banstick\` to block it across Anti-Scam groups.`;
         await ctx.reply(msg);
         return msg;
       }
@@ -871,7 +871,7 @@ export const groupCommands: BotCommand[] = [
         quoted?.videoMessage ||
         quoted?.documentMessage;
       if (!targetMedia) {
-        const msg = `Reply to a bad sticker, photo, or video with \`${ctx.prefix}bansticker\` (or \`${ctx.prefix}unbansticker\` to remove).`;
+        const msg = `Reply to a bad sticker, photo, or video with \`${ctx.prefix}banstick\` (or \`${ctx.prefix}banstick unban\` to remove).`;
         await ctx.reply(msg);
         return msg;
       }
@@ -883,7 +883,14 @@ export const groupCommands: BotCommand[] = [
         return msg;
       }
 
-      if (ctx.commandName === 'unbansticker' || ctx.args[0]?.toLowerCase() === 'off' || ctx.args[0]?.toLowerCase() === 'unban') {
+      const invokedToken = extractBodyText(ctx.msg.message).trim().slice(ctx.prefix.length).trim().split(/\s+/)[0]?.toLowerCase() || '';
+      if (
+        invokedToken === 'unbansticker' ||
+        invokedToken === 'unbanstick' ||
+        ctx.commandName === 'unbansticker' ||
+        ctx.args[0]?.toLowerCase() === 'off' ||
+        ctx.args[0]?.toLowerCase() === 'unban'
+      ) {
         const removed = vipStore.unbanSticker(sha);
         const msg = removed
           ? 'Media removed from the banned list.'
@@ -915,16 +922,17 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'antidelete',
+    name: 'antidel',
+    aliases: ['antidelete', 'antirevoke'],
     category: 'group',
     description: 'Deleted group messages ko auto-recover kare',
-    usage: 'antidelete on/off',
+    usage: 'antidel on/off',
     groupOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       if (arg !== 'on' && arg !== 'off') {
         const current = vipStore.getGroupConfig(ctx.chatId).antidelete;
-        const msg = `Antidelete is currently *${current ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}antidelete on\` or \`${ctx.prefix}antidelete off\``;
+        const msg = `Antidelete is currently *${current ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}antidel on\` or \`${ctx.prefix}antidel off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -996,10 +1004,11 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'setwelcome',
+    name: 'setwel',
+    aliases: ['setwelcome', 'welcomemsg'],
     category: 'group',
     description: 'Group ke liye custom welcome message set kare ({user}, {group}, {count})',
-    usage: 'setwelcome <message|reset>',
+    usage: 'setwel <message|reset>',
     groupOnly: true,
     execute: async (ctx) => {
       if (!ctx.isSimulated) {
@@ -1012,7 +1021,7 @@ export const groupCommands: BotCommand[] = [
       const rawText = ctx.text.trim();
       if (!rawText) {
         const current = vipStore.getGroupConfig(ctx.chatId).welcomeMessage || '(default)';
-        const msg = `Current Welcome Message:\n${current}\n\nUsage: \`${ctx.prefix}setwelcome Welcome {user} to {group}!\`\nReset: \`${ctx.prefix}setwelcome reset\``;
+        const msg = `Current Welcome Message:\n${current}\n\nUsage: \`${ctx.prefix}setwel Welcome {user} to {group}!\`\nReset: \`${ctx.prefix}setwel reset\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -1029,10 +1038,11 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'setgoodbye',
+    name: 'setbye',
+    aliases: ['setgoodbye', 'byemsg'],
     category: 'group',
     description: 'Group ke liye custom goodbye message set kare ({user}, {group}, {count})',
-    usage: 'setgoodbye <message|reset>',
+    usage: 'setbye <message|reset>',
     groupOnly: true,
     execute: async (ctx) => {
       if (!ctx.isSimulated) {
@@ -1045,7 +1055,7 @@ export const groupCommands: BotCommand[] = [
       const rawText = ctx.text.trim();
       if (!rawText) {
         const current = vipStore.getGroupConfig(ctx.chatId).goodbyeMessage || '(default)';
-        const msg = `Current Goodbye Message:\n${current}\n\nUsage: \`${ctx.prefix}setgoodbye Goodbye {user} from {group}!\`\nReset: \`${ctx.prefix}setgoodbye reset\``;
+        const msg = `Current Goodbye Message:\n${current}\n\nUsage: \`${ctx.prefix}setbye Goodbye {user} from {group}!\`\nReset: \`${ctx.prefix}setbye reset\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -1762,11 +1772,11 @@ export const groupCommands: BotCommand[] = [
       ),
   },
   {
-    name: 'antiforward',
-    aliases: ['noforward'],
+    name: 'nofwd',
+    aliases: ['antiforward', 'noforward', 'nofwdmsg'],
     category: 'group',
     description: 'Non-admins ke forwarded ya frequently forwarded messages auto-delete kare',
-    usage: 'antiforward <on|off>',
+    usage: 'nofwd <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) =>
@@ -1794,11 +1804,11 @@ export const groupCommands: BotCommand[] = [
       ),
   },
   {
-    name: 'antisticker',
-    aliases: ['nosticker'],
+    name: 'nostick',
+    aliases: ['antisticker', 'nosticker'],
     category: 'group',
     description: 'Non-admins ke stickers ko is group mein automatic delete kare',
-    usage: 'antisticker <on|off>',
+    usage: 'nostick <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) =>
@@ -2176,11 +2186,21 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'welcomeimg',
-    aliases: ['welcomeimage', 'wimg', 'imgwelcome', 'welcomecard'],
+    name: 'welcome2',
+    aliases: [
+      'welcoming2',
+      'welcoming',
+      'welcomeimg',
+      'welcomeimage',
+      'wimg',
+      'wlcimg',
+      'wlc2',
+      'imgwelcome',
+      'welcomecard',
+    ],
     category: 'group',
-    description: 'New member join hone par profile photo aur group naam ke sath stylized Welcome Image Card on/off kare',
-    usage: 'welcomeimg <on|off>',
+    description: 'New member join hone par DP, naam, group aur Welcome Shayari ke sath image card on/off kare',
+    usage: 'welcome2 <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) =>
@@ -2188,7 +2208,7 @@ export const groupCommands: BotCommand[] = [
         ctx,
         'welcomeImg',
         'Welcome Image Card',
-        'New members will receive a stylized welcome image card with their name, number, and profile photo.',
+        'New members will receive a stylized welcome image card with their photo, name, group, and Welcome Shayari.',
         { requireBotAdminWhenOn: false }
       ),
   },
@@ -2210,11 +2230,11 @@ export const groupCommands: BotCommand[] = [
       ),
   },
   {
-    name: 'antikickall',
-    aliases: ['nokickall', 'antimasskick'],
+    name: 'noraid',
+    aliases: ['antikickall', 'nokickall', 'antimasskick'],
     category: 'group',
     description: 'Rapid/bulk member removals (kickall attempt) karne wale admin ko turant demote kare (bina members re-add kiye)',
-    usage: 'antikickall <on|off>',
+    usage: 'noraid <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) =>
@@ -2227,11 +2247,11 @@ export const groupCommands: BotCommand[] = [
       ),
   },
   {
-    name: 'antiadminkick',
-    aliases: ['noadminkick', 'protectadmin', 'antiadminremove'],
+    name: 'antiakick',
+    aliases: ['antiadminkick', 'noadminkick', 'protectadmin', 'antiadminremove'],
     category: 'group',
     description: 'Agar koi admin dusre admin ko remove kare to bot us admin ko auto re-add + admin bana de aur attacker ko demote kare',
-    usage: 'antiadminkick <on|off>',
+    usage: 'antiakick <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) =>
@@ -2244,11 +2264,11 @@ export const groupCommands: BotCommand[] = [
       ),
   },
   {
-    name: 'gcstatusremove',
-    aliases: ['gcstatusrem', 'statuslinkremove'],
+    name: 'gcremove',
+    aliases: ['gcstatusremove', 'gcrm', 'gcstatusrem', 'statuslinkremove', 'nogcstatus'],
     category: 'group',
     description: 'Group mein link ya group status mention karne wale member ko delete + 3 warnings ke baad remove kare',
-    usage: 'gcstatusremove <on|off>',
+    usage: 'gcremove <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) =>
@@ -2289,7 +2309,7 @@ export const groupCommands: BotCommand[] = [
         `• AI Chat: *OFF* | Welcome / Card / Goodbye: *OFF*`,
         `• Antilink / Antidelete / Slow Mode: *OFF*`,
         `• Anti-Add / Anti-Forward / Anti-Media / Anti-Sticker: *OFF*`,
-        `• Anti-Bot / Anti-PayMsg / Anti-Admin / Anti-AdminKick / Anti-KickAll / GCStatusRemove: *OFF*`,
+        `• Anti-Bot / Anti-PayMsg / Anti-Admin / Anti-AdminKick / Anti-KickAll / GC-Remove: *OFF*`,
         `• Anti-Scam: *${reset.antiScam ? 'ON (Global Default)' : 'OFF'}* | Anti-Mention: *${reset.antiStatusMention ? 'ON (Global Default)' : 'OFF'}*`,
         `• Warnings & Mutes: *Cleared*`,
       ].join('\n');
@@ -2298,12 +2318,12 @@ export const groupCommands: BotCommand[] = [
     },
   },
   {
-    name: 'multimessage',
-    aliases: ['multimsg', 'mm', 'linkblast', 'sendmulti', 'spamlink'],
+    name: 'multimsg',
+    aliases: ['multimessage', 'mm', 'linkblast', 'sendmulti', 'spamlink'],
     category: 'group',
     description:
       'Kisi bhi group ya chat mein lagaya gaya GC link ya message 100-500+ quantity mein fast speed ke sath send kare',
-    usage: 'multimessage <link/message> <quantity: 100|200|300|400|500> | .multimessage stop',
+    usage: 'multimsg <link/message> <quantity: 100|200|300|400|500> | .multimsg stop',
     cooldownSeconds: 2,
     execute: async (ctx) => {
       // Allow Bot Owner, VIP sub-bot owners, or Group Admins (in groups)
@@ -2347,12 +2367,12 @@ export const groupCommands: BotCommand[] = [
           `Send any GC link or message repeatedly at high speed:`,
           ``,
           `*Usage:*`,
-          `• \`${ctx.prefix}multimessage https://chat.whatsapp.com/... 100\``,
-          `• \`${ctx.prefix}multimessage https://chat.whatsapp.com/... 200\``,
-          `• \`${ctx.prefix}multimessage Join fast https://chat.whatsapp.com/... 500\``,
-          `• \`${ctx.prefix}multimessage 300 https://chat.whatsapp.com/...\``,
-          `• Reply to a link/message with \`${ctx.prefix}multimessage 100\``,
-          `• \`${ctx.prefix}multimessage stop\` — Stop an active blast`,
+          `• \`${ctx.prefix}multimsg https://chat.whatsapp.com/... 100\``,
+          `• \`${ctx.prefix}multimsg https://chat.whatsapp.com/... 200\``,
+          `• \`${ctx.prefix}multimsg Join fast https://chat.whatsapp.com/... 500\``,
+          `• \`${ctx.prefix}multimsg 300 https://chat.whatsapp.com/...\``,
+          `• Reply to a link/message with \`${ctx.prefix}multimsg 100\``,
+          `• \`${ctx.prefix}multimsg stop\` — Stop an active blast`,
         ].join('\n');
         await ctx.reply(msg);
         return msg;
