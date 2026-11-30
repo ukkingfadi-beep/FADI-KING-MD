@@ -23,9 +23,10 @@ import {
   sendEncryptedPayMessage,
 } from '../utils/mediaHelper.ts';
 import { vipStore } from '../utils/vipStore.ts';
+import { hasGroupStatusMedia, isStatusMentionStubMessage } from '../utils/statusStore.ts';
 
 const LINK_REGEX =
-  /(https?:\/\/[^\s]+|www\.[^\s]+|chat\.whatsapp\.com\/[A-Za-z0-9]+|whatsapp\.com\/channel\/[A-Za-z0-9]+|wa\.me\/[0-9]+|t\.me\/[A-Za-z0-9_]+|youtu\.be\/[^\s]+|discord\.gg\/[A-Za-z0-9]+|bit\.ly\/[^\s]+|tinyurl\.com\/[^\s]+|shorturl\.at\/[^\s]+|(?:instagram|tiktok|facebook|twitter|x|snapchat)\.com\/[^\s]+|fb\.watch\/[^\s]+|\b[a-z0-9-]+\.(?:com|net|org|pk|in|io|app|me|xyz|tv|link|gg|co|site|shop|online)\/[^\s]*)/i;
+  /(https?:\/\/[^\s]+|www\.[^\s]+|chat\.whatsapp\.com(?:\/[A-Za-z0-9_-]*)?|whatsapp\.com\/channel\/[A-Za-z0-9_-]+|wa\.me(?:\/[0-9+_-]*)?|t\.me(?:\/[A-Za-z0-9_+-]*)?|youtu\.be(?:\/[^\s]*)?|discord\.gg(?:\/[A-Za-z0-9_-]*)?|bit\.ly(?:\/[^\s]*)?|tinyurl\.com(?:\/[^\s]*)?|shorturl\.at(?:\/[^\s]*)?|fb\.watch(?:\/[^\s]*)?|linktr\.ee(?:\/[^\s]*)?|(?:instagram|tiktok|facebook|twitter|x|snapchat|youtube)\.com(?:\/[^\s]*)?|\b[a-z0-9][a-z0-9-]{1,62}\.(?:com|net|org|pk|in|io|app|me|xyz|tv|link|gg|co|site|shop|online|store|live|club|info|biz|top|pro|tech|dev|ai|cc|ly|to|us|uk)(?:\/[^\s]*)?\b)/i;
 
 const ABUSIVE_WORDS_REGEX =
   /(?:\b(madarchod|maderchod|madar\s*chod|bhenchod|behenchod|bhosdike|bhosdika|bhosdi|bsdk|bkl|mc|bc|mkc|bhen\s*ke\s*lode|chutiya|chutiye|chutiyapa|chut|choot|harami|haramzada|haramzadi|haramkhor|kamina|kameena|kameene|kutti|kutta|kutte|kamine|gandu|gaand|gand|randi|randwa|randi\s*ka|lund|lauda|lavda|loda|lodu|chodu|chodna|chod|bhadwa|bhadwe|kanjar|kanjri|tatti|suwar|suar|ullu\s+ka\s+pattha|teri\s+ma+|teri\s+behan|maa\s+ki\s+chut|fuck(?:ing|er|ed|off)?|motherfucker|bitch(?:es|ing)?|asshole|bastard|dickhead|dick|cock|pussy|slut|whore|cunt|bullshit|shit)\b|(?:m[\W_]*a[\W_]*d[\W_]*a[\W_]*r[\W_]*c[\W_]*h[\W_]*o[\W_]*d|b[\W_]*h[\W_]*e[\W_]*n[\W_]*c[\W_]*h[\W_]*o[\W_]*d|c[\W_]*h[\W_]*u[\W_]*t[\W_]*i[\W_]*y[\W_]*a|b[\W_]*h[\W_]*o[\W_]*s[\W_]*d[\W_]*i))/i;
@@ -1036,6 +1037,196 @@ async function processGroupParticipantsUpdate(
   }
 }
 
+function extractLinkInspectionText(msg: WAMessage, body: string): string {
+  const parts: string[] = [];
+  if (body) parts.push(body);
+
+  const collectFromLayer = (layer: unknown, depth = 0): void => {
+    if (!layer || typeof layer !== 'object' || depth > 5) return;
+    const obj = layer as Record<string, unknown>;
+    const ext = obj.extendedTextMessage as Record<string, unknown> | undefined;
+    if (ext) {
+      for (const k of ['text', 'matchedText', 'canonicalUrl', 'title', 'description']) {
+        if (typeof ext[k] === 'string' && ext[k]) parts.push(ext[k] as string);
+      }
+    }
+    for (const mediaKey of [
+      'imageMessage',
+      'videoMessage',
+      'ptvMessage',
+      'documentMessage',
+      'audioMessage',
+    ]) {
+      const m = obj[mediaKey] as Record<string, unknown> | undefined;
+      if (m) {
+        if (typeof m.caption === 'string' && m.caption) parts.push(m.caption);
+        if (typeof m.title === 'string' && m.title) parts.push(m.title);
+      }
+    }
+    const buttons = obj.buttonsMessage as Record<string, unknown> | undefined;
+    if (buttons) {
+      if (typeof buttons.contentText === 'string') parts.push(buttons.contentText);
+      if (typeof buttons.footerText === 'string') parts.push(buttons.footerText);
+    }
+    const interactive = obj.interactiveMessage as
+      | {
+          body?: { text?: string };
+          footer?: { text?: string };
+          header?: { title?: string; subtitle?: string };
+          nativeFlowMessage?: { buttons?: Array<{ buttonParamsJson?: string }> };
+        }
+      | undefined;
+    if (interactive) {
+      if (interactive.body?.text) parts.push(interactive.body.text);
+      if (interactive.footer?.text) parts.push(interactive.footer.text);
+      if (interactive.header?.title) parts.push(interactive.header.title);
+      if (interactive.header?.subtitle) parts.push(interactive.header.subtitle);
+      for (const btn of interactive.nativeFlowMessage?.buttons || []) {
+        if (btn?.buttonParamsJson) parts.push(btn.buttonParamsJson);
+      }
+    }
+    for (const nestedKey of [
+      'ephemeralMessage',
+      'viewOnceMessage',
+      'viewOnceMessageV2',
+      'viewOnceMessageV2Extension',
+      'documentWithCaptionMessage',
+      'deviceSentMessage',
+      'botInvokeMessage',
+      'groupStatusMessage',
+      'groupStatusMessageV2',
+      'groupStatusMentionMessage',
+      'statusMentionMessage',
+      'associatedChildMessage',
+    ]) {
+      const wrapper = obj[nestedKey] as { message?: unknown } | undefined;
+      if (wrapper?.message) collectFromLayer(wrapper.message, depth + 1);
+    }
+  };
+
+  collectFromLayer(msg.message);
+  const ctxInfo = extractContextInfo(msg.message) as
+    | {
+        externalAdReply?: {
+          sourceUrl?: string;
+          mediaUrl?: string;
+          thumbnailUrl?: string;
+          title?: string;
+          body?: string;
+        };
+      }
+    | undefined;
+  if (ctxInfo?.externalAdReply) {
+    for (const v of [
+      ctxInfo.externalAdReply.sourceUrl,
+      ctxInfo.externalAdReply.mediaUrl,
+      ctxInfo.externalAdReply.thumbnailUrl,
+      ctxInfo.externalAdReply.title,
+      ctxInfo.externalAdReply.body,
+    ]) {
+      if (typeof v === 'string' && v) parts.push(v);
+    }
+  }
+
+  return parts.join('\n').trim();
+}
+
+function hasUnauthorizedLink(msg: WAMessage, body: string): boolean {
+  const inspectionText = extractLinkInspectionText(msg, body);
+  if (!inspectionText) return false;
+  return Boolean(LINK_REGEX.test(inspectionText) || extractFirstUrl(inspectionText));
+}
+
+async function deleteOffendingGroupMessage(
+  sock: WASocket,
+  chatId: string,
+  msg: WAMessage,
+  meta?: { addressingMode?: string } | null,
+  senderParticipant?: { id?: string | null; lid?: string | null; phoneNumber?: string | null },
+  senderCandidates: string[] = []
+): Promise<boolean> {
+  const msgId = msg.key?.id;
+  if (!msgId) return false;
+  const cleanChatId = normalizeBareJid(chatId) || chatId;
+
+  const participantSet = new Set<string>();
+  const addParticipant = (raw?: string | null) => {
+    const bare = normalizeBareJid(raw);
+    if (bare && !bare.endsWith('@g.us') && bare !== 'status@broadcast') {
+      participantSet.add(bare);
+    }
+  };
+
+  addParticipant(msg.key.participant);
+  addParticipant(msg.key.participantAlt);
+  addParticipant(senderParticipant?.id);
+  addParticipant(senderParticipant?.lid);
+  addParticipant(senderParticipant?.phoneNumber);
+  for (const c of senderCandidates) addParticipant(c);
+
+  // Ensure both LID and PN variants are represented when available so Baileys v7 revokes succeed across addressing modes
+  if (sock.signalRepository?.lidMapping) {
+    for (const jid of Array.from(participantSet)) {
+      try {
+        if (isLidUser(jid) && sock.signalRepository.lidMapping.getPNForLID) {
+          addParticipant(await sock.signalRepository.lidMapping.getPNForLID(jid));
+        } else if (
+          jid.endsWith('@s.whatsapp.net') &&
+          sock.signalRepository.lidMapping.getLIDForPN
+        ) {
+          addParticipant(await sock.signalRepository.lidMapping.getLIDForPN(jid));
+        }
+      } catch {
+        // Ignore missing LID/PN mapping
+      }
+    }
+  }
+
+  const allParticipants = Array.from(participantSet);
+  const lidParticipant = allParticipants.find((j) => isLidUser(j));
+  const pnParticipant = allParticipants.find((j) => j.endsWith('@s.whatsapp.net'));
+  const rawNormalized = normalizeBareJid(msg.key.participant);
+
+  const orderedTargets: string[] = [];
+  const pushUnique = (j?: string) => {
+    if (j && !orderedTargets.includes(j)) orderedTargets.push(j);
+  };
+
+  if (meta?.addressingMode === 'lid') {
+    pushUnique(lidParticipant);
+    pushUnique(rawNormalized);
+    pushUnique(pnParticipant);
+  } else {
+    pushUnique(rawNormalized);
+    pushUnique(pnParticipant);
+    pushUnique(lidParticipant);
+  }
+  for (const j of allParticipants) {
+    if (orderedTargets.length >= 2) break;
+    pushUnique(j);
+  }
+
+  if (orderedTargets.length === 0) {
+    orderedTargets.push(cleanChatId);
+  }
+
+  // Send primary revoke + at most 1 alternate addressing-mode revoke (e.g., 1 LID + 1 PN) so clients in either mode delete immediately
+  const targetsToSend = orderedTargets.slice(0, 2);
+  const results = await Promise.allSettled(
+    targetsToSend.map((participant) =>
+      sock.sendMessage(cleanChatId, {
+        delete: {
+          remoteJid: cleanChatId,
+          fromMe: Boolean(msg.key.fromMe),
+          id: msgId,
+          participant,
+        },
+      })
+    )
+  );
+  return results.some((r) => r.status === 'fulfilled');
+}
+
 export async function enforceAntilink(
   sock: WASocket,
   msg: WAMessage,
@@ -1048,7 +1239,7 @@ export async function enforceAntilink(
   const groupCfg = vipStore.getGroupConfig(chatId);
   const mode = groupCfg.antilinkMode || (groupCfg.antilink ? 'delete' : 'off');
   if (mode === 'off' && !groupCfg.antilink) return false;
-  if (!LINK_REGEX.test(body)) return false;
+  if (!hasUnauthorizedLink(msg, body)) return false;
 
   try {
     let meta = await getCachedGroupMetadata(sock, chatId);
@@ -1072,13 +1263,7 @@ export async function enforceAntilink(
     const senderJid = senderParticipant?.id || senderCandidates[0] || chatId;
     const senderDisplay = jidUserPart(senderParticipant?.phoneNumber || senderJid);
 
-    const deleteKey = {
-      remoteJid: chatId,
-      fromMe: false,
-      id: msg.key.id,
-      participant: msg.key.participant || senderParticipant?.id || senderJid,
-    };
-    await sock.sendMessage(chatId, { delete: deleteKey });
+    await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
 
     if (mode === 'kick') {
       await sock.sendMessage(chatId, {
@@ -1107,7 +1292,7 @@ export async function enforceAntilink(
         warnings[warnKey] = count;
         vipStore.updateGroupConfig(chatId, { warnings });
         await sock.sendMessage(chatId, {
-          text: `*Antilink Warning ${count}/3*\n@${senderDisplay}, links are not allowed here. After 3 warnings you will be automatically removed.`,
+          text: `*Antilink Warning ${count}/3*\n@${senderDisplay}, links are not allowed here. Message deleted (after 3 warnings you will be automatically removed).`,
           mentions: [senderJid],
         });
         logger.security('antilink', `Deleted link & issued warning ${count}/3 to +${senderDisplay} in ${chatId}`);
@@ -1240,13 +1425,7 @@ export async function enforceAntiScam(
     const senderJid = senderParticipant?.id || senderCandidates[0] || chatId;
     const senderDisplay = jidUserPart(senderParticipant?.phoneNumber || senderJid);
 
-    const deleteKey = {
-      remoteJid: chatId,
-      fromMe: false,
-      id: msg.key.id,
-      participant: msg.key.participant || senderParticipant?.id || senderJid,
-    };
-    await sock.sendMessage(chatId, { delete: deleteKey });
+    await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
 
     const warnKey = jidUserPart(senderJid);
     const antiScamWarnings = { ...(groupCfg.antiScamWarnings || {}) };
@@ -1279,6 +1458,9 @@ export async function enforceAntiScam(
 }
 
 export function isStatusMentionPayload(msg: WAMessage, body: string): boolean {
+  if (isStatusMentionStubMessage(msg.message) || hasGroupStatusMedia(msg.message)) {
+    return true;
+  }
   const inner = unwrapMessage(msg.message);
   const ctxInfo = extractContextInfo(msg.message) as
     | (Record<string, unknown> & { statusMentionMessageInfo?: unknown; statusMentions?: unknown[] })
@@ -1293,6 +1475,8 @@ export function isStatusMentionPayload(msg: WAMessage, body: string): boolean {
       rawMsg.statusMentionMessage ||
       rawMsg.groupStatusMessage ||
       rawMsg.groupStatusMessageV2 ||
+      rawMsg.statusNotificationMessage ||
+      rawMsg.statusQuotedMessage ||
       inner?.groupStatusMentionMessage ||
       inner?.statusMentionMessage ||
       inner?.groupStatusMessage ||
@@ -1318,7 +1502,7 @@ export async function enforceGcStatusRemove(
   const groupCfg = vipStore.getGroupConfig(chatId);
   if (!groupCfg.gcStatusRemove) return false;
 
-  const hasLink = Boolean(body && (LINK_REGEX.test(body) || extractFirstUrl(body)));
+  const hasLink = hasUnauthorizedLink(msg, body);
   const hasStatusMention = isStatusMentionPayload(msg, body);
   if (!hasLink && !hasStatusMention) return false;
 
@@ -1345,18 +1529,23 @@ export async function enforceGcStatusRemove(
     const senderJid = senderParticipant?.id || senderCandidates[0] || chatId;
     const senderDisplay = jidUserPart(senderParticipant?.phoneNumber || senderJid);
 
-    const deleteKey = {
-      remoteJid: chatId,
-      fromMe: false,
-      id: msg.key.id,
-      participant: msg.key.participant || senderParticipant?.id || senderJid,
-    };
-    await sock.sendMessage(chatId, { delete: deleteKey });
+    await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
+
+    const violationLabel = hasStatusMention ? 'status/group status mention' : 'group/external link';
+    if (groupCfg.gcStatusRemoveMode === 'kick') {
+      await sock.sendMessage(chatId, {
+        text: `🚫 *GC Status & Link Remove — Removed*\n@${senderDisplay} sent a ${violationLabel} and has been automatically removed.`,
+        mentions: [senderJid],
+      });
+      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
+      invalidateGroupMetadataCache(chatId);
+      logger.security('gcStatusRemove', `Deleted ${violationLabel} & kicked +${senderDisplay} in ${chatId}`);
+      return true;
+    }
 
     const warnKey = jidUserPart(senderJid);
     const gcStatusWarnings = { ...(groupCfg.gcStatusWarnings || {}) };
     const count = (gcStatusWarnings[warnKey] || 0) + 1;
-    const violationLabel = hasStatusMention ? 'status/group status mention' : 'group/external link';
 
     if (count >= 3) {
       delete gcStatusWarnings[warnKey];
@@ -1419,13 +1608,7 @@ export async function enforceAntiStatusMention(
     const senderJid = senderParticipant?.id || senderCandidates[0] || chatId;
     const senderDisplay = jidUserPart(senderParticipant?.phoneNumber || senderJid);
 
-    const deleteKey = {
-      remoteJid: chatId,
-      fromMe: false,
-      id: msg.key.id,
-      participant: msg.key.participant || senderParticipant?.id || senderJid,
-    };
-    await sock.sendMessage(chatId, { delete: deleteKey });
+    await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
     await sock.sendMessage(chatId, {
       text: `*Anti-Mention Status*\n@${senderDisplay}, mentioning this group in your WhatsApp Status is not allowed here.`,
       mentions: [senderJid],
@@ -1699,16 +1882,9 @@ export async function enforceAdvancedGroupGuards(
 
     const deleteCurrentMsg = async () => {
       if (!botIsAdmin || !msg.key?.id) return;
-      await sock
-        .sendMessage(chatId, {
-          delete: {
-            remoteJid: chatId,
-            fromMe: false,
-            id: msg.key.id,
-            participant: msg.key.participant || senderParticipant?.id || senderJid,
-          },
-        })
-        .catch(() => {});
+      await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates).catch(
+        () => {}
+      );
     };
 
     // 1. Muted User Check (prune expired records lazily)

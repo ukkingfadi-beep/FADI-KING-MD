@@ -622,6 +622,7 @@ export const groupCommands: BotCommand[] = [
     groupOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
+      const secondArg = ctx.args[1]?.toLowerCase();
       if (arg !== 'on' && arg !== 'off' && arg !== 'kick' && arg !== 'delete' && arg !== 'warn') {
         const cfg = vipStore.getGroupConfig(ctx.chatId);
         const mode = cfg.antilinkMode || (cfg.antilink ? 'delete' : 'off');
@@ -645,6 +646,7 @@ export const groupCommands: BotCommand[] = [
         return msg;
       }
 
+      const turningOff = arg === 'off' || secondArg === 'off';
       let botAdminNote = '';
       if (!ctx.isSimulated) {
         const check = await verifyGroupAdmins(ctx, { requireBotAdmin: false });
@@ -652,12 +654,12 @@ export const groupCommands: BotCommand[] = [
           await ctx.reply(check.reason!);
           return check.reason!;
         }
-        if (arg !== 'off' && !check.botIsAdmin) {
+        if (!turningOff && !check.botIsAdmin) {
           botAdminNote = '\n_Note: Promote the bot to Group Admin so it can delete links & remove spammers._';
         }
       }
 
-      if (arg === 'off') {
+      if (turningOff) {
         vipStore.updateGroupConfig(ctx.chatId, { antilink: false, antilinkMode: 'off' });
         const msg = 'Group Antilink protection turned *OFF*.';
         await ctx.reply(msg);
@@ -2292,18 +2294,70 @@ export const groupCommands: BotCommand[] = [
     name: 'gcremove',
     aliases: ['gcstatusremove', 'gcrm', 'gcstatusrem', 'statuslinkremove', 'nogcstatus'],
     category: 'group',
-    description: 'Group mein link ya group status mention karne wale member ko delete + 3 warnings ke baad remove kare',
-    usage: 'gcremove <on|off>',
+    description: 'Group mein link ya group status mention karne wale member ka message delete + 3 warnings ke baad remove kare',
+    usage: 'gcremove <on|delete|warn|kick|off>',
     groupOnly: true,
     cooldownSeconds: 3,
-    execute: async (ctx) =>
-      togglePerGroupProtection(
-        ctx,
-        'gcStatusRemove',
-        'GC Status & Link Remove (3-Warn Auto Kick)',
-        'Links and group status mentions sent by non-admins will be deleted immediately, with auto-removal after 3 warnings.',
-        { requireBotAdminWhenOn: true }
-      ),
+    execute: async (ctx) => {
+      const tokens = ctx.args.map((a) => a.trim().toLowerCase()).filter(Boolean);
+      const hasOff = tokens.includes('off') || tokens.includes('disable');
+      const hasKick = tokens.includes('kick');
+      const hasOnLike =
+        tokens.includes('on') ||
+        tokens.includes('enable') ||
+        tokens.includes('warn') ||
+        tokens.includes('delete') ||
+        hasKick;
+
+      const currentCfg = vipStore.getGroupConfig(ctx.chatId);
+      const check = ctx.isSimulated
+        ? { ok: true, botIsAdmin: true, participants: [] as GroupParticipant[] }
+        : await verifyGroupAdmins(ctx, {
+            requireBotAdmin: Boolean(!hasOff && hasOnLike),
+          });
+      if (!check.ok) {
+        const errText = check.reason || 'Group Admin privileges required.';
+        await ctx.reply(errText);
+        return errText;
+      }
+
+      if (tokens.length === 0 || (!hasOff && !hasOnLike)) {
+        const statusText = !currentCfg.gcStatusRemove
+          ? 'OFF'
+          : currentCfg.gcStatusRemoveMode === 'kick'
+            ? 'ON (Delete + Instant Kick)'
+            : 'ON (Delete + 3-Warn Auto Kick)';
+        const msg = [
+          `🛡️ *GC Status & Link Remove* is currently *${statusText}* in this group.`,
+          `Usage:`,
+          `• \`${ctx.prefix}gcremove on\` (or \`delete\` / \`warn\`) — Delete GC status & links + 3 warnings before auto-kick`,
+          `• \`${ctx.prefix}gcremove kick\` — Delete GC status & links + instant kick`,
+          `• \`${ctx.prefix}gcremove off\` — Turn off`,
+        ].join('\n');
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (hasOff) {
+        vipStore.updateGroupConfig(ctx.chatId, { gcStatusRemove: false });
+        const msg = '⚪ *GC Status & Link Remove turned OFF* for this group.';
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      const mode: 'warn' | 'kick' = hasKick ? 'kick' : 'warn';
+      vipStore.updateGroupConfig(ctx.chatId, {
+        gcStatusRemove: true,
+        gcStatusRemoveMode: mode,
+      });
+
+      const msg =
+        mode === 'kick'
+          ? `🛡️ *GC Status & Link Remove turned ON (Delete + Instant Kick)*.\nAny non-admin link or group status mention will be deleted immediately and the sender removed.`
+          : `🛡️ *GC Status & Link Remove turned ON (Delete + 3-Warn Auto Kick)*.\nAny non-admin link or group status mention will be deleted immediately with a warning (auto-kick after 3 warnings).`;
+      await ctx.reply(msg);
+      return msg;
+    },
   },
   {
     name: 'resetgroup',

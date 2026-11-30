@@ -342,6 +342,16 @@ export async function handleIncomingMessage(
       );
       if (mentionBlocked) return;
 
+      const antilinkBlocked = await enforceAntilink(
+        sock,
+        msg,
+        body,
+        chatId,
+        senderCandidates,
+        isOwner
+      );
+      if (antilinkBlocked) return;
+
       const scamBlocked = await enforceAntiScam(
         sock,
         msg,
@@ -488,12 +498,6 @@ export async function handleIncomingMessage(
     }
 
     if (!body) return;
-
-    // Enforce group antilink before command parsing
-    if (isGroup) {
-      const blocked = await enforceAntilink(sock, msg, body, chatId, senderCandidates, isOwner);
-      if (blocked) return;
-    }
 
     const activePrefix = cfg.prefix;
     const supportedPrefixes = Array.from(new Set([activePrefix, '.', '/']));

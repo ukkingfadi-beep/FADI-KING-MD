@@ -68,6 +68,7 @@ export interface GroupConfig {
   antiAdminKick?: boolean;
   antiKickAll?: boolean;
   gcStatusRemove?: boolean;
+  gcStatusRemoveMode?: 'warn' | 'kick';
   slowModeSeconds?: number;
   mutedUsers?: Record<string, MutedUserEntry>;
   aiEnabled?: boolean;
@@ -674,6 +675,7 @@ export const vipStore = {
         antiAdminKick: false,
         antiKickAll: false,
         gcStatusRemove: false,
+        gcStatusRemoveMode: 'warn',
         slowModeSeconds: 0,
         mutedUsers: {},
         aiEnabled: false,
@@ -708,6 +710,7 @@ export const vipStore = {
       antiAdminKick: Boolean(found.antiAdminKick),
       antiKickAll: Boolean(found.antiKickAll),
       gcStatusRemove: Boolean(found.gcStatusRemove),
+      gcStatusRemoveMode: found.gcStatusRemoveMode === 'kick' ? 'kick' : 'warn',
       slowModeSeconds: Math.max(0, Number(found.slowModeSeconds || 0)),
       mutedUsers: found.mutedUsers || {},
       aiEnabled: Boolean(found.aiEnabled),
@@ -748,6 +751,7 @@ export const vipStore = {
       antiAdminKick: Boolean(g.antiAdminKick),
       antiKickAll: Boolean(g.antiKickAll),
       gcStatusRemove: Boolean(g.gcStatusRemove),
+      gcStatusRemoveMode: g.gcStatusRemoveMode === 'kick' ? 'kick' : 'warn',
       slowModeSeconds: Math.max(0, Number(g.slowModeSeconds || 0)),
       mutedUsers: g.mutedUsers || {},
       aiEnabled: Boolean(g.aiEnabled),
@@ -801,6 +805,9 @@ export const vipStore = {
     if (typeof patch.antiAdminKick === 'boolean') cleanPatch.antiAdminKick = patch.antiAdminKick;
     if (typeof patch.antiKickAll === 'boolean') cleanPatch.antiKickAll = patch.antiKickAll;
     if (typeof patch.gcStatusRemove === 'boolean') cleanPatch.gcStatusRemove = patch.gcStatusRemove;
+    if (patch.gcStatusRemoveMode === 'warn' || patch.gcStatusRemoveMode === 'kick') {
+      cleanPatch.gcStatusRemoveMode = patch.gcStatusRemoveMode;
+    }
     if (typeof patch.slowModeSeconds === 'number' && Number.isFinite(patch.slowModeSeconds)) {
       cleanPatch.slowModeSeconds = Math.max(0, Math.min(3600, Math.floor(patch.slowModeSeconds)));
     }
@@ -868,6 +875,7 @@ export const vipStore = {
       antiAdminKick: false,
       antiKickAll: false,
       gcStatusRemove: false,
+      gcStatusRemoveMode: 'warn',
       slowModeSeconds: 0,
       mutedUsers: {},
       aiEnabled: false,
