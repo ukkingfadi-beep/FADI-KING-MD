@@ -8,7 +8,7 @@ import {
   type WAMessage,
 } from '@whiskeysockets/baileys';
 import { isValidPhone, loadConfig, normalizePhone, saveConfig } from '../config/bot.config.ts';
-import { normalizeFileSha256, recordKnownGroupAdmins } from '../handlers/group.ts';
+import { normalizeFileSha256, recordKnownGroupAdmins, revokeGroupStatusByKey } from '../handlers/group.ts';
 import {
   extractBodyText,
   extractContextInfo,
@@ -585,7 +585,7 @@ export const groupCommands: BotCommand[] = [
           const sockRef = ctx.sock;
           const keyToDelete = sentKey;
           setTimeout(() => {
-            void sockRef.sendMessage(gid, { delete: keyToDelete }).catch(() => {});
+            void revokeGroupStatusByKey(sockRef, gid, keyToDelete).catch(() => {});
           }, autoRemoveSec * 1000);
         }
 

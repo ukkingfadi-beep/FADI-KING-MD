@@ -81,7 +81,7 @@ import {
   type DashboardStatusItem,
 } from '../utils/statusStore.ts';
 import { vipStore, type GroupConfig, type VipTier } from '../utils/vipStore.ts';
-import { handleGroupParticipantsUpdate } from './group.ts';
+import { enforceGroupEditGuards, handleGroupParticipantsUpdate } from './group.ts';
 import { handleIncomingMessage } from './message.ts';
 
 export type ConnectionStatus =
@@ -897,6 +897,13 @@ function processSocketMessageUpdates(
         cacheMessage(synthetic);
         void precacheViewOnceMedia(sock, synthetic);
         void recordSocketMessageToLiveStore(sock, sessionKey, synthetic);
+        if (upd.key.remoteJid.endsWith('@g.us') && !upd.key.fromMe) {
+          if (upd.update.message.editedMessage) {
+            void enforceGroupEditGuards(sock, synthetic);
+          } else {
+            void handleIncomingMessage(sock, synthetic, getCachedMessage);
+          }
+        }
       }
     } catch (err) {
       logger.warn('crashGuard', `Isolated message update error: ${(err as Error).message}`);

@@ -283,6 +283,7 @@ export async function resolveSenderInfo(
   if (isGroup) {
     add(msg.key?.participantAlt);
     add(msg.key?.participant);
+    add((msg as { participant?: string }).participant);
     if (msg.key?.fromMe) {
       add(sock.user?.id);
       add(sock.user?.lid);

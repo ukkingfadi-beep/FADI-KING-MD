@@ -1,4 +1,12 @@
-import { getUrlInfo, type BaileysEventMap, type WAMessage, type WASocket } from '@whiskeysockets/baileys';
+import {
+  generateWAMessageFromContent,
+  getUrlInfo,
+  proto,
+  type BaileysEventMap,
+  type WAMessage,
+  type WAMessageKey,
+  type WASocket,
+} from '@whiskeysockets/baileys';
 import { loadConfig, normalizePhone } from '../config/bot.config.ts';
 import {
   extractBodyText,
@@ -14,6 +22,7 @@ import {
   jidUserPart,
   lookupKnownUserName,
   normalizeBareJid,
+  resolveSenderInfo,
   unwrapMessage,
 } from '../utils/jidHelper.ts';
 import { logger } from '../utils/logger.ts';
@@ -23,7 +32,12 @@ import {
   sendEncryptedPayMessage,
 } from '../utils/mediaHelper.ts';
 import { vipStore } from '../utils/vipStore.ts';
-import { hasGroupStatusMedia, isStatusMentionStubMessage } from '../utils/statusStore.ts';
+import {
+  getStatusById,
+  getStatusMentionMeta,
+  hasGroupStatusMedia,
+  isStatusMentionStubMessage,
+} from '../utils/statusStore.ts';
 
 const LINK_REGEX =
   /(https?:\/\/[^\s]+|www\.[^\s]+|chat\.whatsapp\.com(?:\/[A-Za-z0-9_-]*)?|whatsapp\.com\/channel\/[A-Za-z0-9_-]+|wa\.me(?:\/[0-9+_-]*)?|t\.me(?:\/[A-Za-z0-9_+-]*)?|youtu\.be(?:\/[^\s]*)?|discord\.gg(?:\/[A-Za-z0-9_-]*)?|bit\.ly(?:\/[^\s]*)?|tinyurl\.com(?:\/[^\s]*)?|shorturl\.at(?:\/[^\s]*)?|fb\.watch(?:\/[^\s]*)?|linktr\.ee(?:\/[^\s]*)?|(?:instagram|tiktok|facebook|twitter|x|snapchat|youtube)\.com(?:\/[^\s]*)?|\b[a-z0-9][a-z0-9-]{1,62}\.(?:com|net|org|pk|in|io|app|me|xyz|tv|link|gg|co|site|shop|online|store|live|club|info|biz|top|pro|tech|dev|ai|cc|ly|to|us|uk)(?:\/[^\s]*)?\b)/i;
@@ -1085,6 +1099,23 @@ function extractLinkInspectionText(msg: WAMessage, body: string): string {
         if (btn?.buttonParamsJson) parts.push(btn.buttonParamsJson);
       }
     }
+    const statusQuoted = obj.statusQuotedMessage as { text?: string } | undefined;
+    if (statusQuoted?.text) parts.push(statusQuoted.text);
+    const editedNested = (
+      obj.editedMessage as {
+        message?: { protocolMessage?: { editedMessage?: unknown } } & Record<string, unknown>;
+      } | undefined
+    )?.message;
+    if (editedNested) {
+      if (editedNested.protocolMessage?.editedMessage) {
+        collectFromLayer(editedNested.protocolMessage.editedMessage, depth + 1);
+      } else {
+        collectFromLayer(editedNested, depth + 1);
+      }
+    }
+    const protoEdited = (obj.protocolMessage as { editedMessage?: unknown } | undefined)?.editedMessage;
+    if (protoEdited) collectFromLayer(protoEdited, depth + 1);
+
     for (const nestedKey of [
       'ephemeralMessage',
       'viewOnceMessage',
@@ -1135,6 +1166,183 @@ function hasUnauthorizedLink(msg: WAMessage, body: string): boolean {
   const inspectionText = extractLinkInspectionText(msg, body);
   if (!inspectionText) return false;
   return Boolean(LINK_REGEX.test(inspectionText) || extractFirstUrl(inspectionText));
+}
+
+interface GroupRevokeTarget {
+  id: string;
+  remoteJid: string;
+  fromMe: boolean;
+  participant?: string;
+  isGroupStatus: boolean;
+}
+
+function collectGroupRevokeTargets(
+  cleanChatId: string,
+  msg: WAMessage,
+  isStatusMessage: boolean
+): GroupRevokeTarget[] {
+  const targets = new Map<string, GroupRevokeTarget>();
+
+  const addTarget = (
+    rawKey: proto.IMessageKey | null | undefined,
+    isGroupStatusKey: boolean
+  ) => {
+    const id = String(rawKey?.id || '').trim();
+    if (!id) return;
+    const rawRemote = rawKey?.remoteJid ? normalizeBareJid(rawKey.remoteJid) : cleanChatId;
+    // WhatsApp group revokes can only delete items scoped to the group itself
+    if (rawRemote && rawRemote !== cleanChatId) return;
+
+    const existing = targets.get(id);
+    const participant = rawKey?.participant ? normalizeBareJid(rawKey.participant) : undefined;
+    const fromMe = Boolean(rawKey?.fromMe);
+    if (!existing) {
+      targets.set(id, {
+        id,
+        remoteJid: cleanChatId,
+        fromMe,
+        participant,
+        isGroupStatus: isGroupStatusKey,
+      });
+    } else {
+      existing.isGroupStatus = existing.isGroupStatus || isGroupStatusKey;
+      if (!existing.participant && participant) existing.participant = participant;
+    }
+  };
+
+  addTarget(msg.key, isStatusMessage);
+
+  const visited = new Set<object>();
+  const walkReferencedKeys = (layer: proto.IMessage | null | undefined, depth = 0) => {
+    if (!layer || typeof layer !== 'object' || depth > 6 || visited.has(layer)) return;
+    visited.add(layer);
+
+    if (layer.statusNotificationMessage?.originalMessageKey) {
+      addTarget(layer.statusNotificationMessage.originalMessageKey, true);
+    }
+    if (layer.statusNotificationMessage?.responseMessageKey) {
+      addTarget(layer.statusNotificationMessage.responseMessageKey, true);
+    }
+    if (layer.statusQuotedMessage?.originalStatusId) {
+      addTarget(layer.statusQuotedMessage.originalStatusId, true);
+    }
+    if (layer.protocolMessage?.key) {
+      addTarget(layer.protocolMessage.key, isStatusMessage);
+    }
+    const parentAssoc = layer.messageContextInfo?.messageAssociation?.parentMessageKey;
+    if (parentAssoc) {
+      addTarget(parentAssoc, isStatusMessage);
+    }
+
+    const children: Array<proto.IMessage | null | undefined> = [
+      layer.ephemeralMessage?.message,
+      layer.deviceSentMessage?.message,
+      layer.associatedChildMessage?.message,
+      layer.botInvokeMessage?.message,
+      layer.groupStatusMessage?.message,
+      layer.groupStatusMessageV2?.message,
+      layer.groupStatusMentionMessage?.message,
+      layer.statusMentionMessage?.message,
+      layer.editedMessage?.message,
+      layer.editedMessage?.message?.protocolMessage?.editedMessage,
+      layer.protocolMessage?.editedMessage,
+    ];
+    for (const child of children) {
+      if (child) walkReferencedKeys(child, depth + 1);
+    }
+  };
+
+  walkReferencedKeys(msg.message);
+
+  if (msg.key?.id) {
+    const mentionMeta = getStatusMentionMeta(msg.key.id);
+    if (mentionMeta?.referencedStatusIds?.length) {
+      for (const refId of mentionMeta.referencedStatusIds) {
+        const linked = getStatusById(refId);
+        if (linked?.msg?.key) {
+          addTarget(linked.msg.key, true);
+        } else {
+          addTarget({ remoteJid: cleanChatId, id: refId, fromMe: Boolean(msg.key.fromMe) }, true);
+        }
+      }
+    }
+    const directStatus = getStatusById(msg.key.id);
+    if (directStatus?.msg?.key) {
+      addTarget(directStatus.msg.key, true);
+    }
+  }
+
+  return Array.from(targets.values());
+}
+
+async function relayGroupStatusRevokeStanza(
+  sock: WASocket,
+  cleanChatId: string,
+  targetKey: WAMessageKey
+): Promise<boolean> {
+  if (typeof sock.relayMessage !== 'function') return false;
+  try {
+    const userJid =
+      normalizeBareJid(sock.user?.id || sock.authState?.creds?.me?.id) ||
+      `${loadConfig().ownerNumber}@s.whatsapp.net`;
+    const revokeProto: proto.IMessage = {
+      protocolMessage: {
+        key: {
+          remoteJid: cleanChatId,
+          fromMe: Boolean(targetKey.fromMe),
+          id: targetKey.id,
+          ...(targetKey.participant ? { participant: targetKey.participant } : {}),
+        },
+        type: proto.Message.ProtocolMessage.Type.REVOKE,
+      },
+    };
+    const built = generateWAMessageFromContent(cleanChatId, revokeProto, { userJid });
+    await sock.relayMessage(cleanChatId, built.message!, {
+      messageId: built.key.id!,
+      additionalAttributes: {
+        edit: targetKey.fromMe ? '7' : '8',
+      },
+      additionalNodes: [
+        {
+          tag: 'meta',
+          attrs: {
+            is_group_status: 'true',
+            origin: 'group_status',
+          },
+        },
+      ],
+    });
+    return true;
+  } catch (err) {
+    logger.warn(
+      'gcStatusRemove',
+      `Group status meta revoke failed for ${targetKey.id} in ${cleanChatId}: ${(err as Error).message}`
+    );
+    return false;
+  }
+}
+
+export async function revokeGroupStatusByKey(
+  sock: WASocket,
+  chatId: string,
+  rawKey: WAMessageKey
+): Promise<boolean> {
+  const cleanChatId = normalizeBareJid(chatId) || chatId;
+  if (!rawKey?.id) return false;
+  const cleanKey: WAMessageKey = {
+    remoteJid: cleanChatId,
+    fromMe: Boolean(rawKey.fromMe),
+    id: rawKey.id,
+    ...(rawKey.participant ? { participant: normalizeBareJid(rawKey.participant) } : {}),
+  };
+  const [standardRes, groupStatusRes] = await Promise.allSettled([
+    sock.sendMessage(cleanChatId, { delete: cleanKey }),
+    relayGroupStatusRevokeStanza(sock, cleanChatId, cleanKey),
+  ]);
+  return (
+    standardRes.status === 'fulfilled' ||
+    (groupStatusRes.status === 'fulfilled' && Boolean(groupStatusRes.value))
+  );
 }
 
 async function deleteOffendingGroupMessage(
@@ -1210,21 +1418,34 @@ async function deleteOffendingGroupMessage(
     orderedTargets.push(cleanChatId);
   }
 
-  // Send primary revoke + at most 1 alternate addressing-mode revoke (e.g., 1 LID + 1 PN) so clients in either mode delete immediately
-  const targetsToSend = orderedTargets.slice(0, 2);
-  const results = await Promise.allSettled(
-    targetsToSend.map((participant) =>
-      sock.sendMessage(cleanChatId, {
-        delete: {
-          remoteJid: cleanChatId,
-          fromMe: Boolean(msg.key.fromMe),
-          id: msgId,
-          participant,
-        },
-      })
-    )
+  const isStatusPayload = isStatusMentionPayload(msg, extractBodyText(msg.message));
+  const revokeTargets = collectGroupRevokeTargets(cleanChatId, msg, isStatusPayload);
+  const baseParticipants = orderedTargets.slice(0, 2);
+
+  const revokePromises: Array<Promise<unknown>> = [];
+  for (const target of revokeTargets) {
+    const participantsForTarget = target.participant
+      ? Array.from(new Set([target.participant, ...baseParticipants])).slice(0, 2)
+      : baseParticipants;
+
+    for (const participant of participantsForTarget) {
+      const deleteKey: WAMessageKey = {
+        remoteJid: cleanChatId,
+        fromMe: target.fromMe,
+        id: target.id,
+        participant,
+      };
+      revokePromises.push(sock.sendMessage(cleanChatId, { delete: deleteKey }));
+      if (target.isGroupStatus || isStatusPayload) {
+        revokePromises.push(relayGroupStatusRevokeStanza(sock, cleanChatId, deleteKey));
+      }
+    }
+  }
+
+  const results = await Promise.allSettled(revokePromises);
+  return results.some(
+    (r) => r.status === 'fulfilled' && r.value !== false
   );
-  return results.some((r) => r.status === 'fulfilled');
 }
 
 export async function enforceAntilink(
@@ -1531,7 +1752,12 @@ export async function enforceGcStatusRemove(
 
     await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
 
-    const violationLabel = hasStatusMention ? 'status/group status mention' : 'group/external link';
+    const violationLabel =
+      hasStatusMention && hasLink
+        ? 'group status link'
+        : hasStatusMention
+          ? 'status/group status'
+          : 'group/external link';
     if (groupCfg.gcStatusRemoveMode === 'kick') {
       await sock.sendMessage(chatId, {
         text: `🚫 *GC Status & Link Remove — Removed*\n@${senderDisplay} sent a ${violationLabel} and has been automatically removed.`,
@@ -1561,7 +1787,7 @@ export async function enforceGcStatusRemove(
       gcStatusWarnings[warnKey] = count;
       vipStore.updateGroupConfig(chatId, { gcStatusWarnings });
       await sock.sendMessage(chatId, {
-        text: `⚠️ *GC Status/Link Warning ${count}/3*\n@${senderDisplay}, sending links or group status mentions is not allowed here. Message deleted (after 3 warnings you will be removed).`,
+        text: `⚠️ *GC Status/Link Warning ${count}/3*\n@${senderDisplay}, sending links or group statuses is not allowed here. Message & status deleted (after 3 warnings you will be removed).`,
         mentions: [senderJid],
       });
       logger.security('gcStatusRemove', `Deleted ${violationLabel} & issued warning ${count}/3 to +${senderDisplay} in ${chatId}`);
@@ -1570,6 +1796,30 @@ export async function enforceGcStatusRemove(
   } catch (err) {
     logger.warn('gcStatusRemove', `GCstatusremove check failed: ${(err as Error).message}`);
   }
+  return false;
+}
+
+const processedEditedGuardKeys = new Set<string>();
+
+export async function enforceGroupEditGuards(sock: WASocket, msg: WAMessage): Promise<boolean> {
+  const chatId = msg.key?.remoteJid;
+  if (!chatId || !chatId.endsWith('@g.us') || !msg.message || msg.key?.fromMe) return false;
+  const dedupeKey = `${chatId}:${msg.key.id || ''}:${Number(msg.messageTimestamp || 0)}`;
+  if (processedEditedGuardKeys.has(dedupeKey)) return false;
+  processedEditedGuardKeys.add(dedupeKey);
+  if (processedEditedGuardKeys.size > 500) {
+    const first = processedEditedGuardKeys.values().next().value;
+    if (first) processedEditedGuardKeys.delete(first);
+  }
+
+  const { senderCandidates, senderNumber } = await resolveSenderInfo(sock, msg);
+  const isOwner = vipStore.isOwner(senderNumber);
+  const body = extractBodyText(msg.message).trim();
+
+  if (await enforceGcStatusRemove(sock, msg, body, chatId, senderCandidates, isOwner)) return true;
+  if (await enforceAntiStatusMention(sock, msg, body, chatId, senderCandidates, isOwner)) return true;
+  if (await enforceAntilink(sock, msg, body, chatId, senderCandidates, isOwner)) return true;
+  if (await enforceAntiScam(sock, msg, body, chatId, senderCandidates, isOwner)) return true;
   return false;
 }
 
