@@ -63,6 +63,7 @@ export interface BotConfig {
   botPortalUrl: string;
   welcomeMessage: string;
   goodbyeMessage: string;
+  stealthSpeedCalibrated?: number;
   sessionDir: string;
   databaseDir: string;
 }
@@ -90,22 +91,22 @@ const defaultConfig: BotConfig = {
   maxPairAttempts: Math.max(1, Number(process.env.MAX_PAIR_ATTEMPTS_PER_WINDOW || 6)),
   pairWindowMinutes: Math.max(1, Number(process.env.PAIR_WINDOW_MINUTES || 10)),
   pairCooldownSeconds: Math.max(5, Number(process.env.PAIR_COOLDOWN_SECONDS || 10)),
-  cmdCooldownSeconds: Math.max(0, Number(process.env.CMD_COOLDOWN_SECONDS || 1)),
-  groupCmdCooldownSeconds: Math.max(0, Number(process.env.GROUP_CMD_COOLDOWN_SECONDS || 1)),
+  cmdCooldownSeconds: Math.max(0, Number(process.env.CMD_COOLDOWN_SECONDS || 2)),
+  groupCmdCooldownSeconds: Math.max(0, Number(process.env.GROUP_CMD_COOLDOWN_SECONDS || 2)),
   tagCooldownSeconds: Math.max(15, Number(process.env.TAG_COOLDOWN_SECONDS || 120)),
   tagMaxPerHour: Math.max(1, Number(process.env.TAG_MAX_PER_HOUR || 6)),
   autoReadMessages: process.env.AUTO_READ_MESSAGES === 'true',
   autoStatusSeen: process.env.AUTO_STATUS_SEEN === 'true',
   autoTyping: process.env.AUTO_TYPING === 'true',
   autoRecording: process.env.AUTO_RECORDING === 'true',
-  broadcastDelayMs: Math.max(1000, Number(process.env.BROADCAST_DELAY_MIN_MS || 2500)),
-  broadcastDelayMinMs: Math.max(1000, Number(process.env.BROADCAST_DELAY_MIN_MS || 2500)),
-  broadcastDelayMaxMs: Math.max(1500, Number(process.env.BROADCAST_DELAY_MAX_MS || 5500)),
+  broadcastDelayMs: Math.max(1000, Number(process.env.BROADCAST_DELAY_MIN_MS || 3800)),
+  broadcastDelayMinMs: Math.max(1000, Number(process.env.BROADCAST_DELAY_MIN_MS || 3800)),
+  broadcastDelayMaxMs: Math.max(1500, Number(process.env.BROADCAST_DELAY_MAX_MS || 7200)),
   maxBroadcastTargets: Math.max(1, Number(process.env.MAX_BROADCAST_TARGETS || 25)),
   maxReconnectAttempts: Math.max(1, Number(process.env.MAX_RECONNECT_ATTEMPTS || 8)),
-  humanDelayEnabled: process.env.HUMAN_DELAY_ENABLED === 'true',
-  humanDelayMinMs: Math.max(0, Number(process.env.HUMAN_DELAY_MIN_MS || 150)),
-  humanDelayMaxMs: Math.max(0, Number(process.env.HUMAN_DELAY_MAX_MS || 350)),
+  humanDelayEnabled: process.env.HUMAN_DELAY_ENABLED !== 'false',
+  humanDelayMinMs: Math.max(0, Number(process.env.HUMAN_DELAY_MIN_MS || 900)),
+  humanDelayMaxMs: Math.max(0, Number(process.env.HUMAN_DELAY_MAX_MS || 2100)),
   autoJoinGroupInvite:
     process.env.AUTO_JOIN_GROUP_INVITE || 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
   autoJoinChannelInvite: process.env.AUTO_JOIN_CHANNEL_INVITE || '',
@@ -132,6 +133,7 @@ const defaultConfig: BotConfig = {
     'https://fadi-king-md-production.up.railway.app',
   welcomeMessage: process.env.DEFAULT_WELCOME_MESSAGE || '',
   goodbyeMessage: process.env.DEFAULT_GOODBYE_MESSAGE || '',
+  stealthSpeedCalibrated: 1,
   sessionDir,
   databaseDir,
 };
@@ -194,6 +196,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     botPortalUrl: cfg.botPortalUrl,
     welcomeMessage: cfg.welcomeMessage,
     goodbyeMessage: cfg.goodbyeMessage,
+    stealthSpeedCalibrated: cfg.stealthSpeedCalibrated ?? 1,
   };
 }
 
@@ -236,9 +239,34 @@ export function loadConfig(): BotConfig {
         })(),
         welcomeMessage: String(fromDb.welcomeMessage ?? '').trim(),
         goodbyeMessage: String(fromDb.goodbyeMessage ?? '').trim(),
+        stealthSpeedCalibrated: Number(fromDb.stealthSpeedCalibrated || 0),
         sessionDir: defaultConfig.sessionDir,
         databaseDir: defaultConfig.databaseDir,
       };
+      if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 1) {
+        cachedConfig.humanDelayEnabled = true;
+        cachedConfig.humanDelayMinMs = Math.max(900, Number(cachedConfig.humanDelayMinMs) || 900);
+        cachedConfig.humanDelayMaxMs = Math.max(
+          cachedConfig.humanDelayMinMs + 600,
+          Math.max(2100, Number(cachedConfig.humanDelayMaxMs) || 2100)
+        );
+        cachedConfig.broadcastDelayMinMs = Math.max(
+          3800,
+          Number(cachedConfig.broadcastDelayMinMs) || 3800
+        );
+        cachedConfig.broadcastDelayMaxMs = Math.max(
+          cachedConfig.broadcastDelayMinMs + 1500,
+          Math.max(7200, Number(cachedConfig.broadcastDelayMaxMs) || 7200)
+        );
+        cachedConfig.broadcastDelayMs = cachedConfig.broadcastDelayMinMs;
+        cachedConfig.cmdCooldownSeconds = Math.max(2, Number(cachedConfig.cmdCooldownSeconds) || 2);
+        cachedConfig.groupCmdCooldownSeconds = Math.max(
+          2,
+          Number(cachedConfig.groupCmdCooldownSeconds) || 2
+        );
+        cachedConfig.stealthSpeedCalibrated = 1;
+        dbSetSync('settings', toPersistableConfig(cachedConfig));
+      }
       return cachedConfig;
     }
   } catch {
@@ -488,6 +516,7 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.goodbyeMessage === 'string'
         ? cleanPartial.goodbyeMessage.trim()
         : String(current.goodbyeMessage ?? ''),
+    stealthSpeedCalibrated: 1,
     sessionDir: defaultConfig.sessionDir,
     databaseDir: defaultConfig.databaseDir,
   };

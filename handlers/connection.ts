@@ -296,8 +296,13 @@ export async function runAutoJoinForSocket(params: {
   let channelsFollowed = 0;
   let dirty = false;
 
+  let actionCount = 0;
   for (const code of groupCodes) {
     if (!forceCheck && state.groupCodes.includes(code)) continue;
+    if (actionCount > 0) {
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(2400, 4500)));
+    }
+    actionCount += 1;
     try {
       await sock.groupAcceptInvite(code);
       if (!state.groupCodes.includes(code)) state.groupCodes.push(code);
@@ -321,6 +326,10 @@ export async function runAutoJoinForSocket(params: {
   for (const target of channelTargets) {
     const markerKey = `${target.type}:${target.value}`;
     if (!forceCheck && state.channelKeys.includes(markerKey)) continue;
+    if (actionCount > 0) {
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(2400, 4500)));
+    }
+    actionCount += 1;
     try {
       let newsletterJid = target.type === 'jid' ? target.value : '';
       if (target.type === 'invite' && typeof sock.newsletterMetadata === 'function') {
@@ -383,7 +392,7 @@ export async function syncAutoJoinsAcrossConnectedSessions(): Promise<void> {
   for (let i = 0; i < tasks.length; i += 1) {
     await tasks[i]().catch(() => {});
     if (i < tasks.length - 1) {
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(1800, 3400)));
     }
   }
 }
@@ -462,7 +471,7 @@ function handleSessionOpenActions(params: {
             ].join('\n'),
           })
           .catch(() => {});
-      }, 650);
+      }, getRandomDelayMs(1800, 2900));
       if (typeof t.unref === 'function') t.unref();
     }
   }
@@ -474,7 +483,7 @@ function handleSessionOpenActions(params: {
       sessionKey,
       forceCheck: effectiveFreshPair,
     });
-  }, 1100);
+  }, getRandomDelayMs(2800, 4600));
   if (typeof joinTimer.unref === 'function') joinTimer.unref();
 }
 
@@ -2057,43 +2066,63 @@ export async function executeMultiSessionPromoBroadcast(
     amount1000: number;
   },
   state: PromoBroadcastJobState,
-  delayRangeMs: [number, number] = [450, 800]
+  delayRangeMs?: [number, number]
 ): Promise<PromoBroadcastJobState> {
-  // Phase 1: Discover open groups across all active paired sessions
-  const discoveredByTarget = await Promise.all(
-    targets.map(async (target) => {
-      try {
-        const groupsMap = await target.sock.groupFetchAllParticipating();
-        const openGroups = Object.values(groupsMap).filter(
-          (g) => !g.announce && !g.isCommunityAnnounce
-        );
-        state.totalOpenGroups += openGroups.length;
-        pushPromoLog(state, {
-          sessionId: target.sessionId,
-          sessionPhone: target.phone,
-          sessionName: target.name,
-          status: 'info',
-          message: `Found ${openGroups.length} open group${openGroups.length === 1 ? '' : 's'} (out of ${Object.keys(groupsMap).length} total groups).`,
-        });
-        return { target, openGroups };
-      } catch (err) {
-        pushPromoLog(state, {
-          sessionId: target.sessionId,
-          sessionPhone: target.phone,
-          sessionName: target.name,
-          status: 'failed',
-          message: `Failed loading groups: ${(err as Error).message}`,
-        });
-        return { target, openGroups: [] as Array<{ id: string; subject?: string }> };
-      }
-    })
-  );
+  const cfg = loadConfig();
+  const effectiveDelayRange: [number, number] = delayRangeMs || [
+    Math.max(3500, cfg.broadcastDelayMinMs),
+    Math.max(6800, cfg.broadcastDelayMaxMs),
+  ];
+  const isCustomTestDelay = Boolean(delayRangeMs && delayRangeMs[1] < 1000);
 
-  // Phase 2: Dispatch encrypted PayMsg across sessions (concurrency 3, safe anti-ban spacing per session)
+  // Phase 1: Discover open groups across paired sessions with gentle staggered pacing
+  const discoveredByTarget: Array<{
+    target: PromoBroadcastTargetSocket;
+    openGroups: Array<{ id: string; subject?: string }>;
+  }> = [];
+
+  for (let tIdx = 0; tIdx < targets.length; tIdx += 1) {
+    const target = targets[tIdx];
+    try {
+      const groupsMap = await target.sock.groupFetchAllParticipating();
+      const openGroups = Object.values(groupsMap).filter(
+        (g) => !g.announce && !g.isCommunityAnnounce
+      );
+      state.totalOpenGroups += openGroups.length;
+      pushPromoLog(state, {
+        sessionId: target.sessionId,
+        sessionPhone: target.phone,
+        sessionName: target.name,
+        status: 'info',
+        message: `Found ${openGroups.length} open group${openGroups.length === 1 ? '' : 's'} (out of ${Object.keys(groupsMap).length} total groups).`,
+      });
+      discoveredByTarget.push({ target, openGroups });
+    } catch (err) {
+      pushPromoLog(state, {
+        sessionId: target.sessionId,
+        sessionPhone: target.phone,
+        sessionName: target.name,
+        status: 'failed',
+        message: `Failed loading groups: ${(err as Error).message}`,
+      });
+      discoveredByTarget.push({
+        target,
+        openGroups: [] as Array<{ id: string; subject?: string }>,
+      });
+    }
+    if (!isCustomTestDelay && tIdx < targets.length - 1) {
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(350, 750)));
+    }
+  }
+
+  // Phase 2: Dispatch encrypted PayMsg across sessions (max 2 staggered workers, human-safe jitter + breathers)
   const queue = [...discoveredByTarget];
-  const workerCount = Math.min(3, Math.max(1, queue.length));
+  const workerCount = Math.min(2, Math.max(1, queue.length));
 
-  const runWorker = async () => {
+  const runWorker = async (workerIdx: number) => {
+    if (!isCustomTestDelay && workerIdx > 0) {
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(1400, 2600)));
+    }
     while (queue.length > 0) {
       const next = queue.shift();
       if (!next) break;
@@ -2102,6 +2131,10 @@ export async function executeMultiSessionPromoBroadcast(
       for (let i = 0; i < openGroups.length; i += 1) {
         const gc = openGroups[i];
         try {
+          if (!isCustomTestDelay && !cfg.singleTick) {
+            await target.sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
+            await new Promise((r) => setTimeout(r, getRandomDelayMs(600, 1200)));
+          }
           const res = await sendEncryptedPayMessage(target.sock, {
             chatId: gc.id,
             finalText: payload.finalText,
@@ -2109,6 +2142,9 @@ export async function executeMultiSessionPromoBroadcast(
             currency: payload.currency,
             amount1000: payload.amount1000,
           });
+          if (!isCustomTestDelay && !cfg.singleTick) {
+            void target.sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
+          }
           if (res.keyId) {
             vipStore.registerProtectedPost(res.keyId, gc.id, res.finalText, 0, {
               currency: res.currency,
@@ -2146,18 +2182,24 @@ export async function executeMultiSessionPromoBroadcast(
         }
 
         if (i < openGroups.length - 1) {
-          const [minD, maxD] = delayRangeMs;
-          const waitMs = maxD > minD ? minD + Math.floor(Math.random() * (maxD - minD)) : minD;
+          const [minD, maxD] = effectiveDelayRange;
+          let waitMs = maxD > minD ? minD + Math.floor(Math.random() * (maxD - minD)) : minD;
+          if (!isCustomTestDelay && (i + 1) % 6 === 0) {
+            waitMs += getRandomDelayMs(3800, 6500);
+          }
           if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
         }
       }
 
       state.processedSessions += 1;
       recomputePromoMetrics(state);
+      if (!isCustomTestDelay && queue.length > 0) {
+        await new Promise((r) => setTimeout(r, getRandomDelayMs(1800, 3200)));
+      }
     }
   };
 
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  await Promise.all(Array.from({ length: workerCount }, (_v, idx) => runWorker(idx)));
   state.status = 'completed';
   state.finishedAt = new Date().toISOString();
   recomputePromoMetrics(state);
@@ -2247,11 +2289,14 @@ let watchdogTimer: NodeJS.Timeout | null = null;
 let watchdogRunning = false;
 
 async function restoreSessionsInBatches(sessionNames: string[]): Promise<void> {
-  const BATCH_SIZE = 10;
+  const BATCH_SIZE = 4;
   for (let i = 0; i < sessionNames.length; i += BATCH_SIZE) {
     const batch = sessionNames.slice(i, i + BATCH_SIZE);
     await Promise.all(
-      batch.map(async (name) => {
+      batch.map(async (name, idx) => {
+        if (idx > 0) {
+          await new Promise((r) => setTimeout(r, idx * 250));
+        }
         if (!(await hasSavedSessionAuthAsync(name))) return;
         const cleanPhone = name.replace(/^vip_/, '');
         const meta = getSavedSessionMeta(name);
@@ -2270,7 +2315,7 @@ async function restoreSessionsInBatches(sessionNames: string[]): Promise<void> {
       })
     );
     if (i + BATCH_SIZE < sessionNames.length) {
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(1200, 2200)));
     }
   }
 }
@@ -2333,9 +2378,15 @@ function ensureKeepAliveWatchdog(): void {
           if (mainSock && botState.status === 'connected') {
             void mainSock.sendPresenceUpdate('available').catch(() => {});
           }
+          let offset = 1;
           for (const entry of vipSubSockets.values()) {
             if (entry.info.status === 'connected') {
-              void entry.sock.sendPresenceUpdate('available').catch(() => {});
+              const target = entry.sock;
+              const t = setTimeout(() => {
+                void target.sendPresenceUpdate('available').catch(() => {});
+              }, offset * 220);
+              t.unref?.();
+              offset += 1;
             }
           }
         }

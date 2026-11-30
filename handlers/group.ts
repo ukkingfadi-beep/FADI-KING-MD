@@ -31,6 +31,7 @@ import {
   pickWelcomeShayari,
   sendEncryptedPayMessage,
 } from '../utils/mediaHelper.ts';
+import { getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { vipStore } from '../utils/vipStore.ts';
 import {
   getStatusById,
@@ -1900,14 +1901,25 @@ export async function dispatchOpenGcProtectedPost(
     }).catch(() => undefined);
   }
 
+  const cfg = loadConfig();
+  const minDelay = Math.max(2800, cfg.broadcastDelayMinMs);
+  const maxDelay = Math.max(minDelay + 1200, cfg.broadcastDelayMaxMs);
+
   let sent = 0;
   for (let i = 0; i < openGroups.length; i += 1) {
     const gc = openGroups[i];
     try {
+      if (!cfg.singleTick) {
+        await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
+        await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
+      }
       const result = await sock.sendMessage(
         gc.id,
         urlInfo ? { text: textPayload, linkPreview: urlInfo } : { text: textPayload }
       );
+      if (!cfg.singleTick) {
+        void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
+      }
       sent += 1;
       if (result?.key?.id) {
         vipStore.registerProtectedPost(result.key.id, gc.id, textPayload, 0);
@@ -1916,7 +1928,8 @@ export async function dispatchOpenGcProtectedPost(
       logger.warn('protectedPost', `Failed open-GC send to ${gc.id}: ${(err as Error).message}`);
     }
     if (i < openGroups.length - 1) {
-      await new Promise((r) => setTimeout(r, 350));
+      const extraPause = (i + 1) % 6 === 0 ? getRandomDelayMs(3000, 5000) : 0;
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(minDelay, maxDelay) + extraPause));
     }
   }
   return { sent, totalOpen: openGroups.length };
@@ -1938,10 +1951,18 @@ export async function dispatchOpenGcPayMessage(
     return { sent: 0, totalOpen: 0 };
   }
 
+  const cfg = loadConfig();
+  const minDelay = Math.max(2800, cfg.broadcastDelayMinMs);
+  const maxDelay = Math.max(minDelay + 1200, cfg.broadcastDelayMaxMs);
+
   let sent = 0;
   for (let i = 0; i < openGroups.length; i += 1) {
     const gc = openGroups[i];
     try {
+      if (!cfg.singleTick) {
+        await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
+        await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
+      }
       const res = await sendEncryptedPayMessage(sock, {
         chatId: gc.id,
         finalText: params.finalText,
@@ -1950,6 +1971,9 @@ export async function dispatchOpenGcPayMessage(
         amount1000: params.amount1000,
         requestFrom: params.requestFrom,
       });
+      if (!cfg.singleTick) {
+        void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
+      }
       sent += 1;
       if (res.keyId) {
         vipStore.registerProtectedPost(res.keyId, gc.id, res.finalText, 0, {
@@ -1964,7 +1988,8 @@ export async function dispatchOpenGcPayMessage(
       logger.warn('protectedPost', `Failed open-GC paymsg send to ${gc.id}: ${(err as Error).message}`);
     }
     if (i < openGroups.length - 1) {
-      await new Promise((r) => setTimeout(r, 350));
+      const extraPause = (i + 1) % 6 === 0 ? getRandomDelayMs(3000, 5000) : 0;
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(minDelay, maxDelay) + extraPause));
     }
   }
   return { sent, totalOpen: openGroups.length };
@@ -1981,10 +2006,11 @@ export async function handleAntidelete(
     if (!chatId || !protocolMsg || protocolMsg.type !== 0 || !protocolMsg.key?.id) return;
     if (!chatId.endsWith('@g.us')) return;
 
-    // 1. Protected Open-GC / PayMsg Anti-Delete Lock: even if a Group Admin deletes it, immediately repost!
+    // 1. Protected Open-GC / PayMsg Anti-Delete Lock: even if a Group Admin deletes it, repost after natural jitter!
     const protectedPost = vipStore.consumeProtectedPost(chatId, protocolMsg.key.id);
     if (protectedPost) {
       if (protectedPost.repostCount < 10) {
+        await new Promise((r) => setTimeout(r, getRandomDelayMs(900, 1900)));
         if (protectedPost.paymsg) {
           const resentPay = await sendEncryptedPayMessage(sock, {
             chatId,
