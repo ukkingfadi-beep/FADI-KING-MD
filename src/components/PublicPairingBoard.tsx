@@ -40,7 +40,7 @@ const CORE_SECURITY_FEATURES: SecurityFeatureItem[] = [
   {
     id: 'stealth',
     label: 'Stealth Privacy',
-    detail: 'Private Mode and Single Tick Shield suppress read receipts and restrict commands to the Owner.',
+    detail: 'Private Mode restricts commands strictly to the Owner with human-paced anti-ban protections.',
   },
   {
     id: 'instant',

@@ -1909,17 +1909,13 @@ export async function dispatchOpenGcProtectedPost(
   for (let i = 0; i < openGroups.length; i += 1) {
     const gc = openGroups[i];
     try {
-      if (!cfg.singleTick) {
-        await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
-        await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
-      }
+      await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
       const result = await sock.sendMessage(
         gc.id,
         urlInfo ? { text: textPayload, linkPreview: urlInfo } : { text: textPayload }
       );
-      if (!cfg.singleTick) {
-        void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
-      }
+      void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
       sent += 1;
       if (result?.key?.id) {
         vipStore.registerProtectedPost(result.key.id, gc.id, textPayload, 0);
@@ -1959,10 +1955,8 @@ export async function dispatchOpenGcPayMessage(
   for (let i = 0; i < openGroups.length; i += 1) {
     const gc = openGroups[i];
     try {
-      if (!cfg.singleTick) {
-        await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
-        await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
-      }
+      await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
       const res = await sendEncryptedPayMessage(sock, {
         chatId: gc.id,
         finalText: params.finalText,
@@ -1971,9 +1965,7 @@ export async function dispatchOpenGcPayMessage(
         amount1000: params.amount1000,
         requestFrom: params.requestFrom,
       });
-      if (!cfg.singleTick) {
-        void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
-      }
+      void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
       sent += 1;
       if (res.keyId) {
         vipStore.registerProtectedPost(res.keyId, gc.id, res.finalText, 0, {

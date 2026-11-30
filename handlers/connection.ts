@@ -397,25 +397,7 @@ export async function syncAutoJoinsAcrossConnectedSessions(): Promise<void> {
   }
 }
 
-export async function applySingleTickPresenceAcrossSockets(singleTick: boolean): Promise<void> {
-  const cfg = loadConfig();
-  const presence = singleTick ? 'unavailable' : 'available';
-  if (mainSock && botState.status === 'connected') {
-    await mainSock.sendPresenceUpdate(presence).catch(() => {});
-  }
-  for (const entry of vipSubSockets.values()) {
-    if (entry.info.status === 'connected') {
-      await entry.sock.sendPresenceUpdate(presence).catch(() => {});
-    }
-  }
-  if (!singleTick && cfg.alwaysOnline) {
-    await applyAlwaysOnlinePresenceAcrossSockets(true);
-  }
-}
-
 export async function applyAlwaysOnlinePresenceAcrossSockets(enabled: boolean): Promise<void> {
-  const cfg = loadConfig();
-  if (cfg.singleTick) return;
   const presence = enabled ? 'available' : 'unavailable';
   if (mainSock && botState.status === 'connected') {
     await mainSock.sendPresenceUpdate(presence).catch(() => {});
@@ -449,9 +431,7 @@ function handleSessionOpenActions(params: {
     });
   }
 
-  if (cfg.singleTick) {
-    void sock.sendPresenceUpdate('unavailable').catch(() => {});
-  } else if (cfg.alwaysOnline) {
+  if (cfg.alwaysOnline) {
     void sock.sendPresenceUpdate('available').catch(() => {});
   }
 
@@ -1089,7 +1069,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       syncFullHistory: false,
       shouldSyncHistoryMessage: (hist) =>
         hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
-      markOnlineOnConnect: !cfg.singleTick,
+      markOnlineOnConnect: true,
       connectTimeoutMs: 30_000,
       defaultQueryTimeoutMs: 30_000,
       keepAliveIntervalMs: 15_000,
@@ -1435,7 +1415,7 @@ async function connectSubSession(params: {
     syncFullHistory: false,
     shouldSyncHistoryMessage: (hist) =>
       hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
-    markOnlineOnConnect: !loadConfig().singleTick,
+    markOnlineOnConnect: true,
     connectTimeoutMs: 30_000,
     defaultQueryTimeoutMs: 30_000,
     keepAliveIntervalMs: 15_000,
@@ -2131,7 +2111,7 @@ export async function executeMultiSessionPromoBroadcast(
       for (let i = 0; i < openGroups.length; i += 1) {
         const gc = openGroups[i];
         try {
-          if (!isCustomTestDelay && !cfg.singleTick) {
+          if (!isCustomTestDelay) {
             await target.sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
             await new Promise((r) => setTimeout(r, getRandomDelayMs(600, 1200)));
           }
@@ -2142,7 +2122,7 @@ export async function executeMultiSessionPromoBroadcast(
             currency: payload.currency,
             amount1000: payload.amount1000,
           });
-          if (!isCustomTestDelay && !cfg.singleTick) {
+          if (!isCustomTestDelay) {
             void target.sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
           }
           if (res.keyId) {
@@ -2374,7 +2354,7 @@ function ensureKeepAliveWatchdog(): void {
           await restoreSessionsInBatches(toRestore.slice(0, 20));
         }
 
-        if (cfg.alwaysOnline && !cfg.singleTick) {
+        if (cfg.alwaysOnline) {
           if (mainSock && botState.status === 'connected') {
             void mainSock.sendPresenceUpdate('available').catch(() => {});
           }

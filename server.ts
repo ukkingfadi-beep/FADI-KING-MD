@@ -7,7 +7,6 @@ import { isValidPhone, loadConfig, normalizePhone, saveConfig } from './config/b
 import { findCommand, getAllCommands } from './commands/index.ts';
 import {
   applyAlwaysOnlinePresenceAcrossSockets,
-  applySingleTickPresenceAcrossSockets,
   closeAllSocketsGracefully,
   deleteSessionLiveMessage,
   disconnectMainBot,
@@ -490,7 +489,6 @@ async function startServer(): Promise<void> {
         autoForwardIbToOpenGcs: cfg.autoForwardIbToOpenGcs,
         autoReact: cfg.autoReact,
         aiEnabled: cfg.aiEnabled,
-        singleTick: cfg.singleTick,
         alwaysOnline: cfg.alwaysOnline,
         stickerPack: cfg.stickerPack,
         stickerAuthor: cfg.stickerAuthor,
@@ -658,7 +656,6 @@ async function startServer(): Promise<void> {
           : undefined,
       autoReact: typeof body.autoReact === 'boolean' ? body.autoReact : undefined,
       aiEnabled: typeof body.aiEnabled === 'boolean' ? body.aiEnabled : undefined,
-      singleTick: typeof body.singleTick === 'boolean' ? body.singleTick : undefined,
       alwaysOnline: typeof body.alwaysOnline === 'boolean' ? body.alwaysOnline : undefined,
       stickerPack: typeof body.stickerPack === 'string' ? body.stickerPack : undefined,
       stickerAuthor: typeof body.stickerAuthor === 'string' ? body.stickerAuthor : undefined,
@@ -699,9 +696,6 @@ async function startServer(): Promise<void> {
       updated.autoJoinChannelInvite !== prevCfg.autoJoinChannelInvite
     ) {
       void syncAutoJoinsAcrossConnectedSessions();
-    }
-    if (updated.singleTick !== prevCfg.singleTick) {
-      void applySingleTickPresenceAcrossSockets(updated.singleTick);
     }
     if (updated.alwaysOnline !== prevCfg.alwaysOnline) {
       void applyAlwaysOnlinePresenceAcrossSockets(updated.alwaysOnline);

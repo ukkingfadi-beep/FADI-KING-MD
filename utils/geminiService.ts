@@ -37,15 +37,57 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+export interface AiChatReplyOptions {
+  senderName?: string;
+  quotedText?: string;
+  recentContext?: string;
+  imageBuffer?: Buffer;
+  imageMimeType?: string;
+}
+
 export async function generateAiChatReply(
   userMessage: string,
-  senderName = 'Friend'
+  senderNameOrOptions: string | AiChatReplyOptions = 'Friend'
 ): Promise<string> {
   const ai = getGeminiClient();
-  const prompt = userMessage.trim().slice(0, 2000);
-  if (!prompt) {
+  const opts: AiChatReplyOptions =
+    typeof senderNameOrOptions === 'string'
+      ? { senderName: senderNameOrOptions }
+      : senderNameOrOptions || {};
+  const senderName = (opts.senderName || 'Friend').trim() || 'Friend';
+  const prompt = userMessage.trim().slice(0, 2500);
+  if (!prompt && !opts.imageBuffer && !opts.quotedText) {
     throw new Error('Empty message for AI reply.');
   }
+
+  const contextSections: string[] = [];
+  if (opts.recentContext?.trim()) {
+    contextSections.push(`Recent conversation context:\n${opts.recentContext.trim().slice(0, 1500)}`);
+  }
+  if (opts.quotedText?.trim()) {
+    contextSections.push(`Replied/quoted message:\n"${opts.quotedText.trim().slice(0, 800)}"`);
+  }
+  contextSections.push(
+    prompt
+      ? `${senderName}: ${prompt}`
+      : `${senderName} shared an image or quoted message. Explain or answer it helpfully.`
+  );
+
+  const parts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [];
+  if (opts.imageBuffer && opts.imageBuffer.length > 0) {
+    parts.push({
+      inlineData: {
+        mimeType: opts.imageMimeType || 'image/jpeg',
+        data: opts.imageBuffer.toString('base64'),
+      },
+    });
+  }
+  parts.push({ text: contextSections.join('\n\n') });
+
+  const systemInstruction =
+    'You are FADI KING AI, a smart, friendly, all-knowledge WhatsApp assistant. Answer EVERY question accurately and clearly—general knowledge, math, science, study/homework, coding, tech, Islamic questions, translations, writing, recipes, advice, and casual chat. Match the user\'s language and script naturally (English, Urdu, or Roman Urdu). Keep replies clear, accurate, and formatted cleanly for WhatsApp (*bold* instead of **bold**).';
 
   const callModel = async (model: string) =>
     ai.models.generateContent({
@@ -53,12 +95,11 @@ export async function generateAiChatReply(
       contents: [
         {
           role: 'user',
-          parts: [{ text: `User (${senderName}): ${prompt}` }],
+          parts,
         },
       ],
       config: {
-        systemInstruction:
-          'You are a helpful, polite WhatsApp assistant. Reply concisely and naturally in the same language as the user (English, Urdu, or Roman Urdu). Keep replies short and clear for WhatsApp chat.',
+        systemInstruction,
       },
     });
 

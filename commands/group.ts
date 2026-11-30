@@ -2486,7 +2486,7 @@ export const groupCommands: BotCommand[] = [
       activeMultiMessageRuns.set(ctx.chatId, runState);
 
       const cfg = loadConfig();
-      if (!cfg.singleTick && ctx.msg?.key?.id) {
+      if (ctx.msg?.key?.id) {
         void ctx.sock
           .sendMessage(ctx.chatId, { react: { text: '⚡', key: ctx.msg.key } })
           .catch(() => {});
@@ -2598,7 +2598,7 @@ export const groupCommands: BotCommand[] = [
       }
 
       const elapsedSec = ((Date.now() - runState.startedAt) / 1000).toFixed(1);
-      if (!cfg.singleTick && ctx.msg?.key?.id) {
+      if (ctx.msg?.key?.id) {
         void sock
           .sendMessage(targetChatId, {
             react: { text: runState.cancelled ? '🛑' : '✅', key: ctx.msg.key },

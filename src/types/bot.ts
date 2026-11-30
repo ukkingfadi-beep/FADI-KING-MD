@@ -95,7 +95,6 @@ export interface BotConfigView {
   autoReact: boolean;
   aiEnabled: boolean;
   alwaysOnline?: boolean;
-  singleTick: boolean;
   stickerPack: string;
   stickerAuthor: string;
   menuImageUrl: string;

@@ -2,7 +2,7 @@ import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { loadConfig, normalizePhone } from '../config/bot.config.ts';
 import { findCommand } from '../commands/index.ts';
 import type { CommandContext } from '../commands/types.ts';
-import { generateAiChatReply } from '../utils/geminiService.ts';
+import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
 import {
   extractBodyText,
   extractContextInfo,
@@ -16,9 +16,14 @@ import {
   unwrapMessage,
 } from '../utils/jidHelper.ts';
 import { logger } from '../utils/logger.ts';
-import { downloadMessageMedia } from '../utils/mediaHelper.ts';
+import {
+  downloadMessageMedia,
+  extractQuotedMessage,
+  isViewOnceMediaMessage,
+  unwrapViewOnce,
+} from '../utils/mediaHelper.ts';
 import { inspectAndMitigateThreat } from '../utils/crashGuard.ts';
-import { recordChatMessage } from '../utils/chatHistoryStore.ts';
+import { getRecentChatMessages, recordChatMessage } from '../utils/chatHistoryStore.ts';
 import { commandRateLimiter, getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { formatDurationHuman } from '../utils/reminderStore.ts';
 import { vipStore } from '../utils/vipStore.ts';
@@ -174,9 +179,19 @@ export function pickContextAutoReactEmoji(msg: WAMessage, body: string): string 
 }
 
 const processedMsgIds = new Set<string>();
+const aiBotSentMsgIds = new Set<string>();
 const afkNoticeCooldown = new Map<string, number>();
 const bannedNoticeCooldown = new Map<string, number>();
 const autoReactChatCooldown = new Map<string, number>();
+
+function rememberAiBotSentMsgId(id: string | undefined | null): void {
+  if (!id) return;
+  aiBotSentMsgIds.add(id);
+  if (aiBotSentMsgIds.size > 500) {
+    const first = aiBotSentMsgIds.values().next().value;
+    if (first) aiBotSentMsgIds.delete(first);
+  }
+}
 
 async function notifyIfMentionedAfk(
   sock: WASocket,
@@ -270,7 +285,7 @@ export async function handleIncomingMessage(
     if (!msg.message || !msg.key?.remoteJid) return;
     const cfg = loadConfig();
     if (msg.key.remoteJid === 'status@broadcast') {
-      if (!cfg.singleTick && cfg.autoStatusSeen && !msg.key.fromMe && msg.key.id) {
+      if (cfg.autoStatusSeen && !msg.key.fromMe && msg.key.id) {
         const statusKey = msg.key;
         const t = setTimeout(() => {
           void sock.readMessages([statusKey]).catch(() => {});
@@ -293,28 +308,24 @@ export async function handleIncomingMessage(
     const chatId = msg.key.remoteJid;
     const isGroup = chatId.endsWith('@g.us');
 
-    if (cfg.singleTick) {
-      void sock.sendPresenceUpdate('unavailable').catch(() => {});
-    } else {
-      if (cfg.autoReadMessages && msg.key.id && !msg.key.fromMe) {
-        const readKey = msg.key;
-        const readTimer = setTimeout(() => {
-          void sock.readMessages([readKey]).catch(() => {});
-        }, getRandomDelayMs(650, 1550));
-        readTimer.unref?.();
-      }
+    if (cfg.autoReadMessages && msg.key.id && !msg.key.fromMe) {
+      const readKey = msg.key;
+      const readTimer = setTimeout(() => {
+        void sock.readMessages([readKey]).catch(() => {});
+      }, getRandomDelayMs(650, 1550));
+      readTimer.unref?.();
+    }
 
-      if (!msg.key.fromMe && (cfg.autoRecording || cfg.autoTyping)) {
-        const mode = cfg.autoRecording ? 'recording' : 'composing';
-        const startTimer = setTimeout(() => {
-          void sock.sendPresenceUpdate(mode, chatId).catch(() => {});
-        }, getRandomDelayMs(250, 650));
-        startTimer.unref?.();
-        const presenceTimer = setTimeout(() => {
-          void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
-        }, 3400);
-        if (typeof presenceTimer.unref === 'function') presenceTimer.unref();
-      }
+    if (!msg.key.fromMe && (cfg.autoRecording || cfg.autoTyping)) {
+      const mode = cfg.autoRecording ? 'recording' : 'composing';
+      const startTimer = setTimeout(() => {
+        void sock.sendPresenceUpdate(mode, chatId).catch(() => {});
+      }, getRandomDelayMs(250, 650));
+      startTimer.unref?.();
+      const presenceTimer = setTimeout(() => {
+        void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+      }, 3400);
+      if (typeof presenceTimer.unref === 'function') presenceTimer.unref();
     }
 
     const { senderJid, senderCandidates, senderNumber } = await resolveSenderInfo(sock, msg);
@@ -384,10 +395,9 @@ export async function handleIncomingMessage(
       if (advancedBlocked) return;
     }
 
-    // Auto-React on incoming messages when enabled (disabled in Single Tick Shield & non-owner Private mode)
+    // Auto-React on incoming messages when enabled (disabled in non-owner Private mode)
     if (
       cfg.autoReact &&
-      !cfg.singleTick &&
       !msg.key.fromMe &&
       msg.key.id &&
       (cfg.mode !== 'self' || isOwner)
@@ -527,12 +537,16 @@ export async function handleIncomingMessage(
     const activePrefix = cfg.prefix;
     const supportedPrefixes = Array.from(new Set([activePrefix, '.', '/']));
     const matchedPrefix = supportedPrefixes.find((p) => body.startsWith(p));
+    const withoutPrefixCandidate = matchedPrefix ? body.slice(matchedPrefix.length).trim() : '';
+    const isLikelyCommandInvocation = Boolean(
+      matchedPrefix && /^[a-z0-9]/i.test(withoutPrefixCandidate)
+    );
 
     if (!msg.key.fromMe) {
       void notifyIfMentionedAfk(sock, msg, chatId, senderCandidates);
     }
 
-    if (!matchedPrefix) {
+    if (!isLikelyCommandInvocation) {
       if (isGroup && body) {
         recordChatMessage(chatId, senderJid, msg.pushName || `+${senderNumber}`, body);
       }
@@ -560,41 +574,96 @@ export async function handleIncomingMessage(
       }
 
       // AI Auto-Reply:
-      // - In Groups: ONLY reply in groups where AI was explicitly turned ON (groupCfg.aiEnabled === true), and reply to every question/message!
+      // - In Groups: ONLY reply in groups where AI was explicitly turned ON (groupCfg.aiEnabled === true), and answer every question/message!
       // - In Private DMs/IB: reply when global cfg.aiEnabled is ON.
-      if (!msg.key.fromMe && !bannedEntry && (cfg.mode !== 'self' || isOwner)) {
-        let shouldReplyWithAi = false;
-        if (isGroup) {
-          const groupCfg = vipStore.getGroupConfig(chatId);
-          shouldReplyWithAi = Boolean(groupCfg.aiEnabled);
-        } else {
-          shouldReplyWithAi = Boolean(cfg.aiEnabled);
-        }
+      const msgId = msg.key.id || '';
+      const isBotOwnAiEcho =
+        (msgId && aiBotSentMsgIds.has(msgId)) ||
+        body.startsWith('🤖 *Group AI Auto-Reply') ||
+        body.startsWith('🤖 *DM AI');
+      const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;
+      const shouldReplyWithAi = isGroup
+        ? Boolean(groupCfg?.aiEnabled) && !bannedEntry && !isBotOwnAiEcho
+        : Boolean(cfg.aiEnabled) && !msg.key.fromMe && !bannedEntry && (cfg.mode !== 'self' || isOwner) && !isBotOwnAiEcho;
 
-        if (shouldReplyWithAi && body.trim().length > 0) {
-          try {
-            const startedAt = Date.now();
-            if (!cfg.singleTick && cfg.humanDelayEnabled) {
-              void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+      if (shouldReplyWithAi && body.trim().length > 0 && isGeminiConfigured()) {
+        try {
+          const startedAt = Date.now();
+          if (cfg.humanDelayEnabled) {
+            void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+          }
+
+          const quotedMsg = extractQuotedMessage(msg);
+          const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
+          let imageBuffer: Buffer | undefined;
+          let imageMimeType: string | undefined;
+
+          if (
+            unwrappedMsg?.imageMessage &&
+            hasValidMediaPayload(unwrappedMsg) &&
+            !isViewOnceMediaMessage(msg.message)
+          ) {
+            try {
+              imageBuffer = await downloadMessageMedia(sock, msg);
+              imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
+            } catch {
+              // Proceed with text-only prompt if image download fails
             }
-            const replyText = await generateAiChatReply(body, msg.pushName || 'Friend');
-            if (cfg.humanDelayEnabled) {
-              const targetDelay = getRandomDelayMs(
-                Math.max(1000, cfg.humanDelayMinMs),
-                Math.max(2000, cfg.humanDelayMaxMs)
-              );
-              const elapsed = Date.now() - startedAt;
-              if (elapsed < targetDelay) {
-                await new Promise((r) => setTimeout(r, targetDelay - elapsed));
+          } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
+            const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
+            if (innerQuoted?.imageMessage) {
+              try {
+                imageBuffer = await downloadMessageMedia(sock, {
+                  key: msg.key,
+                  message: innerQuoted,
+                });
+                imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
+              } catch {
+                // Proceed with text-only prompt if quoted image download fails
               }
             }
-            await sock.sendMessage(chatId, { text: replyText }, { quoted: msg });
-            if (!cfg.singleTick && cfg.humanDelayEnabled) {
-              void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
-            }
-          } catch (aiErr) {
-            logger.error('ai', `AI auto-reply failed: ${(aiErr as Error).message}`);
           }
+
+          const recentHistory = isGroup ? getRecentChatMessages(chatId, 8) : [];
+          const priorHistory =
+            recentHistory.length > 1
+              ? recentHistory
+                  .slice(0, -1)
+                  .map((m) => `${m.senderName}: ${m.text}`)
+                  .join('\n')
+              : '';
+
+          const replyText = await generateAiChatReply(body, {
+            senderName: msg.pushName || 'Friend',
+            quotedText: quotedText || undefined,
+            recentContext: priorHistory || undefined,
+            imageBuffer,
+            imageMimeType,
+          });
+
+          if (cfg.humanDelayEnabled) {
+            const targetDelay = getRandomDelayMs(
+              Math.max(1000, cfg.humanDelayMinMs),
+              Math.max(2000, cfg.humanDelayMaxMs)
+            );
+            const elapsed = Date.now() - startedAt;
+            if (elapsed < targetDelay) {
+              await new Promise((r) => setTimeout(r, targetDelay - elapsed));
+            }
+          }
+
+          const sent = await sock.sendMessage(chatId, { text: replyText }, { quoted: msg });
+          if (sent?.key?.id) {
+            rememberAiBotSentMsgId(sent.key.id);
+          }
+          if (isGroup) {
+            recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', replyText);
+          }
+          if (cfg.humanDelayEnabled) {
+            void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+          }
+        } catch (aiErr) {
+          logger.error('ai', `AI auto-reply failed: ${(aiErr as Error).message}`);
         }
       }
       return;
@@ -602,8 +671,9 @@ export async function handleIncomingMessage(
 
     // Private Mode guard: strictly Owner ONLY (non-owners blocked from all bot commands)
     if (cfg.mode === 'self' && !isOwner) return;
+    if (!matchedPrefix) return;
 
-    const withoutPrefix = body.slice(matchedPrefix.length).trim();
+    const withoutPrefix = withoutPrefixCandidate;
     if (!withoutPrefix) return;
 
     const parts = withoutPrefix.split(/\s+/);
@@ -802,15 +872,13 @@ export async function handleIncomingMessage(
       const waitMs = Math.max(explicitDelayMs, humanPaceMs);
 
       if (waitMs > 0) {
-        if (!cfg.singleTick) {
-          const presenceMode =
-            command.name === 'tts' || command.name === 'voicechg' ? 'recording' : 'composing';
-          void sock.sendPresenceUpdate(presenceMode, chatId).catch(() => {});
-        }
+        const presenceMode =
+          command.name === 'tts' || command.name === 'voicechg' ? 'recording' : 'composing';
+        void sock.sendPresenceUpdate(presenceMode, chatId).catch(() => {});
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
       await command.execute(ctx);
-      if (waitMs > 0 && !cfg.singleTick) {
+      if (waitMs > 0) {
         void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
       }
 

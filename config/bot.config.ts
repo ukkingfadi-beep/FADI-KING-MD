@@ -53,7 +53,6 @@ export interface BotConfig {
   autoReact: boolean;
   aiEnabled: boolean;
   alwaysOnline: boolean;
-  singleTick: boolean;
   stickerPack: string;
   stickerAuthor: string;
   menuImageUrl: string;
@@ -120,7 +119,6 @@ const defaultConfig: BotConfig = {
   autoReact: process.env.AUTO_REACT === 'true',
   aiEnabled: process.env.AI_ENABLED === 'true',
   alwaysOnline: process.env.ALWAYS_ONLINE === 'true',
-  singleTick: process.env.SINGLE_TICK === 'true',
   stickerPack: process.env.STICKER_PACK || 'FADI KING MD',
   stickerAuthor: process.env.STICKER_AUTHOR || 'VIP BOT',
   menuImageUrl:
@@ -186,7 +184,6 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     autoReact: cfg.autoReact,
     aiEnabled: cfg.aiEnabled,
     alwaysOnline: cfg.alwaysOnline,
-    singleTick: cfg.singleTick,
     stickerPack: cfg.stickerPack,
     stickerAuthor: cfg.stickerAuthor,
     menuImageUrl: cfg.menuImageUrl,
@@ -243,6 +240,7 @@ export function loadConfig(): BotConfig {
         sessionDir: defaultConfig.sessionDir,
         databaseDir: defaultConfig.databaseDir,
       };
+      delete (cachedConfig as unknown as Record<string, unknown>).singleTick;
       if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 1) {
         cachedConfig.humanDelayEnabled = true;
         cachedConfig.humanDelayMinMs = Math.max(900, Number(cachedConfig.humanDelayMinMs) || 900);
@@ -282,7 +280,7 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
   const current = cachedConfig || loadConfig();
   const cleanPartial: Partial<BotConfig> = {};
   for (const [key, value] of Object.entries(partial)) {
-    if (value !== undefined) {
+    if (value !== undefined && key !== 'singleTick') {
       (cleanPartial as Record<string, unknown>)[key] = value;
     }
   }
@@ -476,10 +474,6 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.alwaysOnline === 'boolean'
         ? cleanPartial.alwaysOnline
         : Boolean(current.alwaysOnline),
-    singleTick:
-      typeof cleanPartial.singleTick === 'boolean'
-        ? cleanPartial.singleTick
-        : Boolean(current.singleTick),
     stickerPack:
       (typeof cleanPartial.stickerPack === 'string' ? cleanPartial.stickerPack.trim() : '') ||
       String(current.stickerPack || '').trim() ||
@@ -520,9 +514,6 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
     sessionDir: defaultConfig.sessionDir,
     databaseDir: defaultConfig.databaseDir,
   };
-  if (next.singleTick) {
-    next.autoReadMessages = false;
-  }
   cachedConfig = next;
   const persistable = toPersistableConfig(next);
   dbSetSync('settings', persistable);

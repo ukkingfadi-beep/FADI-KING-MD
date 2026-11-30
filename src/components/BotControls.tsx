@@ -52,7 +52,6 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   autoForwardIbToOpenGcs: false,
   autoReact: false,
   aiEnabled: false,
-  singleTick: false,
   alwaysOnline: false,
   stickerPack: 'FADI KING MD',
   stickerAuthor: 'VIP BOT',
@@ -124,7 +123,6 @@ function normalizeBotConfigForm(cfg: Partial<BotConfigView>): BotConfigView {
     ),
     autoReact: Boolean(cfg.autoReact ?? DEFAULT_BOT_CONFIG_FORM.autoReact),
     aiEnabled: Boolean(cfg.aiEnabled ?? DEFAULT_BOT_CONFIG_FORM.aiEnabled),
-    singleTick: Boolean(cfg.singleTick ?? DEFAULT_BOT_CONFIG_FORM.singleTick),
     alwaysOnline: Boolean(cfg.alwaysOnline ?? DEFAULT_BOT_CONFIG_FORM.alwaysOnline),
     stickerPack:
       typeof cfg.stickerPack === 'string' ? cfg.stickerPack : DEFAULT_BOT_CONFIG_FORM.stickerPack,
@@ -963,16 +961,6 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
                   className="w-4 h-4 accent-[#8B5CF6]"
                 />
                 AI Assistant Auto-Replies (.ai on/off)
-              </label>
-
-              <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.singleTick}
-                  onChange={(e) => updateForm({ singleTick: e.target.checked })}
-                  className="w-4 h-4 accent-[#8B5CF6]"
-                />
-                Single Tick Shield (Suppress Blue Ticks & Presence — WA Ban Risk)
               </label>
 
               <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">

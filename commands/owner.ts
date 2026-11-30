@@ -1,8 +1,5 @@
 import { isValidPhone, loadConfig, normalizePhone, saveConfig } from '../config/bot.config.ts';
-import {
-  applyAlwaysOnlinePresenceAcrossSockets,
-  applySingleTickPresenceAcrossSockets,
-} from '../handlers/connection.ts';
+import { applyAlwaysOnlinePresenceAcrossSockets } from '../handlers/connection.ts';
 import { dispatchOpenGcProtectedPost } from '../handlers/group.ts';
 import { anticallStore } from '../utils/anticallStore.ts';
 import { crashGuardStore } from '../utils/crashGuard.ts';
@@ -20,7 +17,12 @@ import {
   normalizeBareJid,
 } from '../utils/jidHelper.ts';
 import { logger } from '../utils/logger.ts';
-import { extractQuotedMessage } from '../utils/mediaHelper.ts';
+import {
+  downloadMessageMedia,
+  extractQuotedMessage,
+  isViewOnceMediaMessage,
+  unwrapViewOnce,
+} from '../utils/mediaHelper.ts';
 import { getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { executeMultiReport, reportStore } from '../utils/reportStore.ts';
 import { vipStore } from '../utils/vipStore.ts';
@@ -563,17 +565,17 @@ export const ownerCommands: BotCommand[] = [
         return msg;
       }
       saveConfig({ autoReact: arg === 'on' });
-      const msg = `All-in-One Smart Auto-React turned *${arg.toUpperCase()}*${arg === 'on' ? ' (reactions now match message mood, salam/dua, funny, love, sad, questions, links & media)' : ''}${cfg.singleTick && arg === 'on' ? ' — Note: paused while 1-Tick Shield is ON' : ''}.`;
+      const msg = `All-in-One Smart Auto-React turned *${arg.toUpperCase()}*${arg === 'on' ? ' (reactions now match message mood, salam/dua, funny, love, sad, questions, links & media)' : ''}.`;
       await ctx.reply(msg);
       return msg;
     },
   },
   {
     name: 'ai',
-    aliases: ['gpt', 'assistant'],
+    aliases: ['gpt', 'assistant', 'chatbot'],
     category: 'owner',
-    description: 'Jis group mein .ai on kare wahan har sawal ka reply kare, ya DM/direct sawal puchhe',
-    usage: 'ai <on|off|global on|global off|your question>',
+    description: 'Jis group mein .ai on kare sirf wahan har sawal ka automatic reply kare, ya direct sawal puchhe',
+    usage: 'ai <on|off|status|global on|global off|your question>',
     execute: async (ctx) => {
       const arg0 = ctx.args[0]?.toLowerCase();
       const arg1 = ctx.args[1]?.toLowerCase();
@@ -615,8 +617,8 @@ export const ownerCommands: BotCommand[] = [
           }
           vipStore.updateGroupConfig(ctx.chatId, { aiEnabled: enabled });
           const msg = enabled
-            ? `Group AI Chat turned *ON* for *this group only*! Every message/question here will now receive an AI reply.`
-            : `Group AI Chat turned *OFF* for this group.`;
+            ? `🤖 *Group AI Auto-Reply: ON*\nActive *sirf isi group* ke liye! Ab is group mein koi bhi jo bhi sawal puchega, AI automatic har cheez ka jawab dega.\n_(Band karne ke liye \`${ctx.prefix}ai off\` likhein)_`
+            : `🤖 *Group AI Auto-Reply: OFF*\nIs group mein automatic AI replies band kar diye gaye hain.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -627,25 +629,50 @@ export const ownerCommands: BotCommand[] = [
           return msg;
         }
         saveConfig({ aiEnabled: enabled });
-        const msg = `DM AI Auto-Replies turned *${arg0.toUpperCase()}* (persisted in database).`;
+        const msg = `🤖 *DM AI Auto-Replies turned ${arg0.toUpperCase()}* (persisted in database; groups remain separate via \`${ctx.prefix}ai on\` inside each group).`;
         await ctx.reply(msg);
         return msg;
       }
 
-      if (!ctx.text.trim()) {
+      const quotedMsg = ctx.msg ? extractQuotedMessage(ctx.msg) : null;
+      const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
+
+      if ((!ctx.text.trim() || arg0 === 'status') && !quotedMsg) {
         if (ctx.isGroup) {
           const groupCfg = vipStore.getGroupConfig(ctx.chatId);
-          const msg = `This Group AI Chat is currently *${groupCfg.aiEnabled ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}ai on\`, \`${ctx.prefix}ai off\`, or \`${ctx.prefix}ai <question>\``;
+          const msg = `🤖 *Group AI Auto-Reply:* *${groupCfg.aiEnabled ? 'ON' : 'OFF'}* (sirf is group ke liye)\n• On karein: \`${ctx.prefix}ai on\`\n• Off karein: \`${ctx.prefix}ai off\`\n• Direct sawal: \`${ctx.prefix}ai <question>\``;
           await ctx.reply(msg);
           return msg;
         }
-        const msg = `DM AI Assistant is currently *${cfg.aiEnabled ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}ai on\`, \`${ctx.prefix}ai off\`, or \`${ctx.prefix}ai <question>\``;
+        const msg = `🤖 *DM AI Assistant:* *${cfg.aiEnabled ? 'ON' : 'OFF'}*\n• On/Off: \`${ctx.prefix}ai on\` / \`${ctx.prefix}ai off\`\n• Direct sawal: \`${ctx.prefix}ai <question>\``;
         await ctx.reply(msg);
         return msg;
       }
 
+      let imageBuffer: Buffer | undefined;
+      let imageMimeType: string | undefined;
+      if (ctx.sock && !ctx.isSimulated && quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
+        const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
+        if (innerQuoted?.imageMessage) {
+          try {
+            imageBuffer = await downloadMessageMedia(ctx.sock, {
+              key: ctx.msg!.key,
+              message: innerQuoted,
+            });
+            imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
+          } catch {
+            // Fall back to text-only if media download fails
+          }
+        }
+      }
+
       try {
-        const answer = await generateAiChatReply(ctx.text.trim(), ctx.pushName);
+        const answer = await generateAiChatReply(ctx.text.trim(), {
+          senderName: ctx.pushName,
+          quotedText: quotedText || undefined,
+          imageBuffer,
+          imageMimeType,
+        });
         await ctx.reply(answer);
         return answer;
       } catch (err) {
@@ -653,34 +680,6 @@ export const ownerCommands: BotCommand[] = [
         await ctx.reply(msg);
         return msg;
       }
-    },
-  },
-  {
-    name: '1tick',
-    aliases: ['singletick', 'stickshield', 'ghosttick'],
-    category: 'owner',
-    description: 'Single Tick Shield on/off kare (read receipts aur online presence suppress kare)',
-    usage: '1tick <on|off>',
-    ownerOnly: true,
-    execute: async (ctx) => {
-      const arg = ctx.args[0]?.toLowerCase();
-      const cfg = loadConfig();
-      if (arg !== 'on' && arg !== 'off') {
-        const msg = `Single Tick Shield is currently *${cfg.singleTick ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}1tick on\` or \`${ctx.prefix}1tick off\``;
-        await ctx.reply(msg);
-        return msg;
-      }
-      const enabled = arg === 'on';
-      saveConfig({
-        singleTick: enabled,
-        ...(enabled ? { autoReadMessages: false } : {}),
-      });
-      await applySingleTickPresenceAcrossSockets(enabled);
-      const msg = enabled
-        ? 'Single Tick Shield turned *ON* (read receipts, blue ticks, typing presence & auto-react suppressed).\n_Note: WhatsApp servers still control delivery acknowledgements and suppressing receipts carries ban risk._'
-        : 'Single Tick Shield turned *OFF*. Normal presence and read behavior restored.';
-      await ctx.reply(msg);
-      return msg;
     },
   },
   {
@@ -717,7 +716,6 @@ export const ownerCommands: BotCommand[] = [
       const enabled = arg === 'on';
       saveConfig({
         alwaysOnline: enabled,
-        ...(enabled && cfg.singleTick ? { singleTick: false } : {}),
       });
       await applyAlwaysOnlinePresenceAcrossSockets(enabled);
       const msg = enabled
