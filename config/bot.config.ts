@@ -138,7 +138,6 @@ const defaultConfig: BotConfig = {
 
 function ensureDirectories(): void {
   fs.mkdirSync(databaseDir, { recursive: true });
-  fs.mkdirSync(sessionDir, { recursive: true });
 }
 
 let cachedConfig: BotConfig | null = null;

@@ -1,5 +1,3 @@
-import fs from 'fs';
-import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { Boom } from '@hapi/boom';
@@ -13,7 +11,6 @@ import {
   makeCacheableSignalKeyStore,
   makeWASocket,
   proto,
-  useMultiFileAuthState,
   WAMessageStubType,
   type BinaryNode,
   type CacheStore,
@@ -41,10 +38,16 @@ import {
   sanitizeMessageInPlace,
 } from '../utils/crashGuard.ts';
 import {
-  backupAuthDirToDb,
-  deleteAuthBackupFromDb,
-  restoreAuthDirsFromDb,
-} from '../utils/db.ts';
+  clearSessionAuth,
+  getSavedSessionMeta,
+  hasSavedSessionAuth,
+  hasSavedSessionAuthAsync,
+  hydrateMongoAuthRegistry,
+  listSavedSessionIds,
+  readAutoJoinMarkerFromDb,
+  useMongoAuthState,
+  writeAutoJoinMarkerToDb,
+} from '../utils/mongoAuthState.ts';
 import {
   extractBodyText,
   extractChannelTargets,
@@ -129,24 +132,7 @@ const vipSubSockets = new Map<string, { sock: WASocket; info: ActiveSessionInfo 
 const vipReconnectTimers = new Map<string, NodeJS.Timeout>();
 const messageCache = new Map<string, WAMessage>();
 const messageByIdCache = new Map<string, WAMessage>();
-const persistedSessionsCache = new Set<string>();
 const pendingFreshPairs = new Set<string>();
-const authBackupTimers = new Map<string, NodeJS.Timeout>();
-let mainHasSavedCredsCache = false;
-let persistedCacheLoaded = false;
-
-function scheduleAuthBackup(sessionKey: string, authDir: string, delayMs = 2500): void {
-  const existing = authBackupTimers.get(sessionKey);
-  if (existing) clearTimeout(existing);
-  const timer = setTimeout(() => {
-    authBackupTimers.delete(sessionKey);
-    if (hasSavedAuth(authDir)) {
-      void backupAuthDirToDb(sessionKey, authDir);
-    }
-  }, delayMs);
-  if (typeof timer.unref === 'function') timer.unref();
-  authBackupTimers.set(sessionKey, timer);
-}
 
 function isSocketWsDead(sock: WASocket | null | undefined): boolean {
   if (!sock) return true;
@@ -277,27 +263,6 @@ function formatPairingCode(raw: string): string {
   return clean;
 }
 
-function hasSavedAuth(authDir: string): boolean {
-  const credsPath = path.join(authDir, 'creds.json');
-  if (!fs.existsSync(credsPath)) return false;
-  try {
-    const creds = JSON.parse(fs.readFileSync(credsPath, 'utf-8')) as { registered?: boolean };
-    return Boolean(creds.registered);
-  } catch {
-    return false;
-  }
-}
-
-async function hasSavedAuthAsync(authDir: string): Promise<boolean> {
-  try {
-    const raw = await fs.promises.readFile(path.join(authDir, 'creds.json'), 'utf-8');
-    const creds = JSON.parse(raw) as { registered?: boolean };
-    return Boolean(creds.registered);
-  } catch {
-    return false;
-  }
-}
-
 function isTerminalDisconnect(statusCode: number | undefined): boolean {
   return (
     statusCode === DisconnectReason.loggedOut ||
@@ -312,31 +277,12 @@ function isTerminalDisconnect(statusCode: number | undefined): boolean {
 const lastConnectNoticeAt = new Map<string, number>();
 const lastCallNoticeAt = new Map<string, number>();
 
-interface AutoJoinMarkerState {
-  groupCodes: string[];
-  channelKeys: string[];
-}
-
-async function readAutoJoinMarker(markerPath: string): Promise<AutoJoinMarkerState> {
-  try {
-    const raw = await fs.promises.readFile(markerPath, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<AutoJoinMarkerState>;
-    return {
-      groupCodes: Array.isArray(parsed.groupCodes) ? parsed.groupCodes : [],
-      channelKeys: Array.isArray(parsed.channelKeys) ? parsed.channelKeys : [],
-    };
-  } catch {
-    return { groupCodes: [], channelKeys: [] };
-  }
-}
-
 export async function runAutoJoinForSocket(params: {
   sock: WASocket;
   sessionKey: string;
-  authDir: string;
   forceCheck?: boolean;
 }): Promise<{ groupsJoined: number; channelsFollowed: number }> {
-  const { sock, sessionKey, authDir, forceCheck = false } = params;
+  const { sock, sessionKey, forceCheck = false } = params;
   const cfg = loadConfig();
   const groupCodes = extractGroupInviteCodes(cfg.autoJoinGroupInvite);
   const channelTargets = extractChannelTargets(cfg.autoJoinChannelInvite);
@@ -344,17 +290,7 @@ export async function runAutoJoinForSocket(params: {
     return { groupsJoined: 0, channelsFollowed: 0 };
   }
 
-  const markerPath = path.join(authDir, '.autojoined.json');
-  const legacyMarkerPath = path.join(authDir, '.autojoined');
-  const state = await readAutoJoinMarker(markerPath);
-  if (state.groupCodes.length === 0 && fs.existsSync(legacyMarkerPath)) {
-    try {
-      const oldCode = (await fs.promises.readFile(legacyMarkerPath, 'utf-8')).trim();
-      if (oldCode) state.groupCodes.push(oldCode);
-    } catch {
-      // Ignore legacy marker
-    }
-  }
+  const state = await readAutoJoinMarkerFromDb(sessionKey);
 
   let groupsJoined = 0;
   let channelsFollowed = 0;
@@ -416,15 +352,13 @@ export async function runAutoJoinForSocket(params: {
   }
 
   if (dirty) {
-    await fs.promises.mkdir(authDir, { recursive: true }).catch(() => {});
-    await fs.promises.writeFile(markerPath, JSON.stringify(state, null, 2), 'utf-8').catch(() => {});
+    await writeAutoJoinMarkerToDb(sessionKey, state).catch(() => {});
   }
 
   return { groupsJoined, channelsFollowed };
 }
 
 export async function syncAutoJoinsAcrossConnectedSessions(): Promise<void> {
-  const cfg = loadConfig();
   const tasks: Array<() => Promise<unknown>> = [];
   if (mainSock && botState.status === 'connected') {
     const s = mainSock;
@@ -432,7 +366,6 @@ export async function syncAutoJoinsAcrossConnectedSessions(): Promise<void> {
       runAutoJoinForSocket({
         sock: s,
         sessionKey: 'main',
-        authDir: path.join(cfg.sessionDir, 'main'),
       })
     );
   }
@@ -443,7 +376,6 @@ export async function syncAutoJoinsAcrossConnectedSessions(): Promise<void> {
         runAutoJoinForSocket({
           sock: s,
           sessionKey: sessionId,
-          authDir: path.join(cfg.sessionDir, sessionId),
         })
       );
     }
@@ -490,18 +422,13 @@ function handleSessionOpenActions(params: {
   sock: WASocket;
   sessionKey: string;
   phone: string;
-  authDir: string;
   isFreshPair: boolean;
 }): void {
-  const { sock, sessionKey, phone, authDir, isFreshPair } = params;
+  const { sock, sessionKey, phone, isFreshPair } = params;
   const cfg = loadConfig();
   const targetJid = phone ? `${phone}@s.whatsapp.net` : sock.user?.id || '';
   const wasPendingFreshPair = pendingFreshPairs.delete(sessionKey);
   const effectiveFreshPair = isFreshPair || wasPendingFreshPair;
-
-  persistedSessionsCache.add(sessionKey);
-  if (sessionKey === 'main') mainHasSavedCredsCache = true;
-  scheduleAuthBackup(sessionKey, authDir, 800);
 
   if (phone) {
     vipStore.recordConnectedSession({
@@ -545,7 +472,6 @@ function handleSessionOpenActions(params: {
     void runAutoJoinForSocket({
       sock,
       sessionKey,
-      authDir,
       forceCheck: effectiveFreshPair,
     });
   }, 1100);
@@ -1027,18 +953,6 @@ export function getPreferredActiveSocket(): WASocket | null {
 }
 
 export function getBotSnapshot() {
-  const cfg = loadConfig();
-  if (!persistedCacheLoaded) {
-    persistedCacheLoaded = true;
-    const mainAuthPath = path.join(cfg.sessionDir, 'main', 'creds.json');
-    mainHasSavedCredsCache = fs.existsSync(mainAuthPath);
-    if (fs.existsSync(cfg.sessionDir)) {
-      for (const entry of fs.readdirSync(cfg.sessionDir, { withFileTypes: true })) {
-        if (entry.isDirectory()) persistedSessionsCache.add(entry.name);
-      }
-    }
-  }
-
   const subSessions: ActiveSessionInfo[] = [];
   for (const entry of vipSubSockets.values()) {
     subSessions.push(entry.info);
@@ -1052,10 +966,10 @@ export function getBotSnapshot() {
     connectedUser: botState.connectedUser,
     lastError: botState.lastError,
     reconnectAttempts: botState.reconnectAttempts,
-    hasSavedCreds: mainHasSavedCredsCache,
+    hasSavedCreds: hasSavedSessionAuth('main'),
     uptimeSeconds: Math.floor((Date.now() - botState.startedAt) / 1000),
     subSessions,
-    persistedSessions: Array.from(persistedSessionsCache),
+    persistedSessions: listSavedSessionIds({ registeredOnly: true }),
   };
 }
 
@@ -1128,8 +1042,6 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
   }
 
   const cfg = loadConfig();
-  const authDir = path.join(cfg.sessionDir, 'main');
-  fs.mkdirSync(authDir, { recursive: true });
 
   botState.status = 'connecting';
   botState.lastError = null;
@@ -1142,7 +1054,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
 
   try {
     const [{ state, saveCreds }, version] = await Promise.all([
-      useMultiFileAuthState(authDir),
+      useMongoAuthState('main'),
       getFastWaVersion(),
     ]);
 
@@ -1186,7 +1098,6 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     attachUnavailableStanzaInterceptor(sock);
     sock.ev.on('creds.update', async () => {
       await saveCreds();
-      scheduleAuthBackup('main', authDir);
     });
 
     let mainPairingTriggered = false;
@@ -1270,7 +1181,6 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
           sock,
           sessionKey: 'main',
           phone,
-          authDir,
           isFreshPair: Boolean(options?.pairingPhone),
         });
       }
@@ -1308,7 +1218,11 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
           botState.lastError = null;
           logger.info('connection', 'WhatsApp pairing verified (515). Completing fast socket handshake...');
           reconnectTimer = setTimeout(() => {
-            void startMainBot();
+            void saveCreds()
+              .catch(() => {})
+              .finally(() => {
+                void startMainBot();
+              });
           }, 80);
           return;
         }
@@ -1317,7 +1231,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         botState.status = 'disconnected';
         botState.lastError = reasonText;
 
-        if (hasSavedAuth(authDir)) {
+        if (hasSavedSessionAuth('main')) {
           botState.reconnectAttempts += 1;
           const baseBackoff = Math.min(30_000, 1500 * Math.pow(1.6, Math.min(botState.reconnectAttempts - 1, 6)));
           const delayMs = baseBackoff + getRandomDelayMs(250, 900);
@@ -1454,12 +1368,7 @@ export async function disconnectMainBot(clearSession = false): Promise<void> {
     mainSock = null;
   }
   if (clearSession) {
-    const authDir = path.join(loadConfig().sessionDir, 'main');
-    fs.rmSync(authDir, { recursive: true, force: true });
-    fs.mkdirSync(authDir, { recursive: true });
-    deleteAuthBackupFromDb('main');
-    mainHasSavedCredsCache = false;
-    persistedSessionsCache.delete('main');
+    await clearSessionAuth('main');
     pendingFreshPairs.delete('main');
     vipStore.markSessionStatus('main', 'logged_out');
   } else {
@@ -1476,12 +1385,11 @@ export async function disconnectMainBot(clearSession = false): Promise<void> {
 async function connectSubSession(params: {
   sessionId: string;
   cleanPhone: string;
-  authDir: string;
   reconnectAttempt?: number;
   existingInfo?: ActiveSessionInfo;
   requestPairingCode?: boolean;
 }): Promise<{ sock: WASocket; info: ActiveSessionInfo; pairingCodePromise?: Promise<string> }> {
-  const { sessionId, cleanPhone, authDir, reconnectAttempt = 0 } = params;
+  const { sessionId, cleanPhone, reconnectAttempt = 0 } = params;
 
   const existingTimer = vipReconnectTimers.get(sessionId);
   if (existingTimer) {
@@ -1499,7 +1407,7 @@ async function connectSubSession(params: {
   }
 
   const [{ state, saveCreds }, version] = await Promise.all([
-    useMultiFileAuthState(authDir),
+    useMongoAuthState(sessionId),
     getFastWaVersion(),
   ]);
 
@@ -1544,7 +1452,6 @@ async function connectSubSession(params: {
   vipSubSockets.set(sessionId, { sock, info: sessionInfo });
   sock.ev.on('creds.update', async () => {
     await saveCreds();
-    scheduleAuthBackup(sessionId, authDir);
   });
 
   let pairingCodePromise: Promise<string> | undefined;
@@ -1621,7 +1528,6 @@ async function connectSubSession(params: {
         sock,
         sessionKey: sessionId,
         phone: connectedPhone,
-        authDir,
         isFreshPair: Boolean(params.requestPairingCode),
       });
     } else if (connection === 'close') {
@@ -1653,7 +1559,6 @@ async function connectSubSession(params: {
               void connectSubSession({
                 sessionId,
                 cleanPhone,
-                authDir,
                 reconnectAttempt: 0,
                 existingInfo: sessionInfo,
                 requestPairingCode: false,
@@ -1665,7 +1570,7 @@ async function connectSubSession(params: {
       }
 
       vipStore.markSessionStatus(sessionId, 'offline');
-      if (hasSavedAuth(authDir)) {
+      if (hasSavedSessionAuth(sessionId)) {
         sessionInfo.status = 'connecting';
         const delayMs = Math.min(30_000, 1000 * Math.pow(1.6, Math.min(reconnectAttempt, 6))) + getRandomDelayMs(150, 500);
         logger.warn(
@@ -1676,7 +1581,6 @@ async function connectSubSession(params: {
           void connectSubSession({
             sessionId,
             cleanPhone,
-            authDir,
             reconnectAttempt: reconnectAttempt + 1,
             existingInfo: sessionInfo,
             requestPairingCode: false,
@@ -1789,9 +1693,7 @@ export async function requestVipSubPairingCode(
   source: 'dashboard' | 'whatsapp_cmd'
 ): Promise<{ success: boolean; code?: string; sessionId?: string; error?: string }> {
   const cleanPhone = normalizePhone(phone);
-  const cfg = loadConfig();
   const sessionId = `vip_${cleanPhone}`;
-  const authDir = path.join(cfg.sessionDir, sessionId);
 
   try {
     const existingTimer = vipReconnectTimers.get(sessionId);
@@ -1810,15 +1712,12 @@ export async function requestVipSubPairingCode(
       vipSubSockets.delete(sessionId);
     }
 
-    await fs.promises.rm(authDir, { recursive: true, force: true }).catch(() => {});
-    await fs.promises.mkdir(authDir, { recursive: true });
-    persistedSessionsCache.add(sessionId);
+    await clearSessionAuth(sessionId);
     pendingFreshPairs.add(sessionId);
 
     const { info, pairingCodePromise } = await connectSubSession({
       sessionId,
       cleanPhone,
-      authDir,
       requestPairingCode: true,
     });
 
@@ -2347,19 +2246,18 @@ export function startPromoBroadcastJob(input: {
 let watchdogTimer: NodeJS.Timeout | null = null;
 let watchdogRunning = false;
 
-async function restoreSessionsInBatches(sessionNames: string[], sessionDir: string): Promise<void> {
+async function restoreSessionsInBatches(sessionNames: string[]): Promise<void> {
   const BATCH_SIZE = 10;
   for (let i = 0; i < sessionNames.length; i += BATCH_SIZE) {
     const batch = sessionNames.slice(i, i + BATCH_SIZE);
     await Promise.all(
       batch.map(async (name) => {
-        const subDir = path.join(sessionDir, name);
-        if (!(await hasSavedAuthAsync(subDir))) return;
-        persistedSessionsCache.add(name);
+        if (!(await hasSavedSessionAuthAsync(name))) return;
         const cleanPhone = name.replace(/^vip_/, '');
+        const meta = getSavedSessionMeta(name);
         vipStore.recordConnectedSession({
           number: cleanPhone,
-          name: `+${cleanPhone}`,
+          name: meta?.meName || `+${cleanPhone}`,
           sessionId: name,
           incrementCount: false,
           status: 'offline',
@@ -2367,7 +2265,6 @@ async function restoreSessionsInBatches(sessionNames: string[], sessionDir: stri
         await connectSubSession({
           sessionId: name,
           cleanPhone,
-          authDir: subDir,
           requestPairingCode: false,
         }).catch(() => {});
       })
@@ -2386,9 +2283,7 @@ function ensureKeepAliveWatchdog(): void {
     void (async () => {
       try {
         const cfg = loadConfig();
-        const mainAuthDir = path.join(cfg.sessionDir, 'main');
-        const mainSaved = await hasSavedAuthAsync(mainAuthDir);
-        mainHasSavedCredsCache = mainSaved;
+        const mainSaved = await hasSavedSessionAuthAsync('main');
 
         // Detect half-dead WebSocket that didn't fire close event on Railway
         if (botState.status === 'connected' && isSocketWsDead(mainSock)) {
@@ -2408,16 +2303,12 @@ function ensureKeepAliveWatchdog(): void {
           void startMainBot();
         }
 
-        const entries = await fs.promises
-          .readdir(cfg.sessionDir, { withFileTypes: true })
-          .catch(() => []);
+        const savedIds = listSavedSessionIds({ registeredOnly: true });
         const toRestore: string[] = [];
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          persistedSessionsCache.add(entry.name);
-          if (!entry.name.startsWith('vip_')) continue;
-          const active = vipSubSockets.get(entry.name);
-          const hasPending = vipReconnectTimers.has(entry.name);
+        for (const sessId of savedIds) {
+          if (!sessId.startsWith('vip_')) continue;
+          const active = vipSubSockets.get(sessId);
+          const hasPending = vipReconnectTimers.has(sessId);
           const subWsDead = Boolean(active && active.info.status === 'connected' && isSocketWsDead(active.sock));
           if (subWsDead && active) {
             active.info.status = 'disconnected';
@@ -2431,11 +2322,11 @@ function ensureKeepAliveWatchdog(): void {
                 active.info.status !== 'logged_out')) &&
             !hasPending
           ) {
-            toRestore.push(entry.name);
+            toRestore.push(sessId);
           }
         }
         if (toRestore.length > 0) {
-          await restoreSessionsInBatches(toRestore.slice(0, 20), cfg.sessionDir);
+          await restoreSessionsInBatches(toRestore.slice(0, 20));
         }
 
         if (cfg.alwaysOnline && !cfg.singleTick) {
@@ -2493,48 +2384,38 @@ export function closeAllSocketsGracefully(): void {
 export function initializeSavedSessionOnBoot(): void {
   const cfg = loadConfig();
   void getFastWaVersion();
-  logger.info('boot', `Baileys auth session directory: ${cfg.sessionDir}`);
 
   void (async () => {
-    const restoredCount = await restoreAuthDirsFromDb(cfg.sessionDir);
-    if (restoredCount > 0) {
-      logger.info('boot', `Hydrated ${restoredCount} saved WhatsApp auth session(s) from database.`);
-    }
+    const { totalSessions, migratedLegacy } = await hydrateMongoAuthRegistry();
+    logger.info(
+      'boot',
+      `MongoDB Baileys session store ready (${totalSessions} persisted session(s)${
+        migratedLegacy > 0 ? `, ${migratedLegacy} legacy session(s) migrated` : ''
+      }).`
+    );
 
-    const mainAuthDir = path.join(cfg.sessionDir, 'main');
-    if (await hasSavedAuthAsync(mainAuthDir)) {
-      mainHasSavedCredsCache = true;
-      persistedSessionsCache.add('main');
-      try {
-        const credsRaw = await fs.promises.readFile(path.join(mainAuthDir, 'creds.json'), 'utf-8');
-        const creds = JSON.parse(credsRaw) as { me?: { id?: string; name?: string } };
-        const mainPhone = normalizePhone((creds.me?.id || '').split('@')[0].split(':')[0]);
-        if (mainPhone) {
-          vipStore.recordConnectedSession({
-            number: mainPhone,
-            name: creds.me?.name || cfg.botName,
-            sessionId: 'main',
-            incrementCount: false,
-            status: 'offline',
-          });
-        }
-      } catch {
-        // Ignore creds read failure
+    if (await hasSavedSessionAuthAsync('main')) {
+      const mainMeta = getSavedSessionMeta('main');
+      const mainPhone = normalizePhone((mainMeta?.meId || '').split('@')[0].split(':')[0]);
+      if (mainPhone) {
+        vipStore.recordConnectedSession({
+          number: mainPhone,
+          name: mainMeta?.meName || cfg.botName,
+          sessionId: 'main',
+          incrementCount: false,
+          status: 'offline',
+        });
       }
-      logger.info('boot', 'Found existing Main WhatsApp MD credentials. Auto-reconnecting...');
+      logger.info('boot', 'Found saved Main WhatsApp MD session in MongoDB. Auto-reconnecting...');
       void startMainBot();
     }
 
-    const entries = await fs.promises
-      .readdir(cfg.sessionDir, { withFileTypes: true })
-      .catch(() => []);
-    const subNames = entries
-      .filter((e) => e.isDirectory() && e.name.startsWith('vip_'))
-      .map((e) => e.name);
-    persistedCacheLoaded = true;
+    const subNames = listSavedSessionIds({ registeredOnly: true }).filter((id) =>
+      id.startsWith('vip_')
+    );
     if (subNames.length > 0) {
-      logger.info('boot', `Restoring ${subNames.length} saved session(s) in fast batches...`);
-      await restoreSessionsInBatches(subNames, cfg.sessionDir);
+      logger.info('boot', `Restoring ${subNames.length} MongoDB-saved session(s) in fast batches...`);
+      await restoreSessionsInBatches(subNames);
     }
   })();
 
@@ -2693,7 +2574,7 @@ export function getLiveControlOverview(): LiveControlOverview {
     const clean = normalizePhone(vip.number);
     if (!clean) continue;
     const expectedSubId = `vip_${clean}`;
-    const hasSavedSub = persistedSessionsCache.has(expectedSubId) || hasSavedAuth(path.join(cfg.sessionDir, expectedSubId));
+    const hasSavedSub = hasSavedSessionAuth(expectedSubId);
     const hasPairedBefore = (vip.pairingCount || 0) > 0 || hasSavedSub;
     map.set(clean, {
       number: clean,
@@ -2718,10 +2599,7 @@ export function getLiveControlOverview(): LiveControlOverview {
     if (!clean) continue;
     const existing = map.get(clean);
     const sid = p.sessionId || `vip_${clean}`;
-    const hasAuth =
-      sid === 'main'
-        ? hasSavedAuth(path.join(cfg.sessionDir, 'main'))
-        : hasSavedAuth(path.join(cfg.sessionDir, sid));
+    const hasAuth = hasSavedSessionAuth(sid);
 
     const derivedStatus: LiveSessionState =
       p.status === 'connected'
@@ -2756,7 +2634,7 @@ export function getLiveControlOverview(): LiveControlOverview {
     const clean = normalizePhone(sub.connectedUser?.phone || sub.phone);
     if (!clean) continue;
     const existing = map.get(clean);
-    const hasAuth = hasSavedAuth(path.join(cfg.sessionDir, sub.sessionId));
+    const hasAuth = hasSavedSessionAuth(sub.sessionId);
     const liveStatus: LiveSessionState =
       sub.status === 'connected'
         ? 'active'
@@ -2787,13 +2665,13 @@ export function getLiveControlOverview(): LiveControlOverview {
     });
   }
 
-  // 4. Overlay persisted vip_* folders that might not be in vipSubSockets yet
+  // 4. Overlay persisted vip_* sessions from MongoDB that might not be in vipSubSockets yet
   for (const sessName of snap.persistedSessions) {
     if (!sessName.startsWith('vip_')) continue;
     const clean = normalizePhone(sessName.replace(/^vip_/, ''));
     if (!clean) continue;
     const existing = map.get(clean);
-    const hasAuth = hasSavedAuth(path.join(cfg.sessionDir, sessName));
+    const hasAuth = hasSavedSessionAuth(sessName);
     if (!existing) {
       map.set(clean, {
         number: clean,
@@ -3342,7 +3220,6 @@ export async function executeSessionAccountAction(
   action: 'reconnect' | 'disconnect' | 'logout' | 'join_group' | 'block' | 'unblock' | 'presence',
   payload?: { inviteCode?: string; target?: string; presence?: 'available' | 'unavailable' }
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
-  const cfg = loadConfig();
   const cleanId = String(sessionId || '').trim();
 
   if (action === 'reconnect') {
@@ -3352,17 +3229,12 @@ export async function executeSessionAccountAction(
     }
     const cleanPhone = normalizePhone(cleanId.replace(/^vip_/, ''));
     const subId = cleanPhone ? `vip_${cleanPhone}` : cleanId;
-    const authDir = path.join(cfg.sessionDir, subId);
-    if (!hasSavedAuth(authDir)) {
-      await restoreAuthDirsFromDb(cfg.sessionDir);
-    }
-    if (!hasSavedAuth(authDir)) {
-      return { ok: false, error: 'No saved WhatsApp credentials found for this session. User needs to pair again.' };
+    if (!(await hasSavedSessionAuthAsync(subId))) {
+      return { ok: false, error: 'No saved WhatsApp credentials found in MongoDB for this session. User needs to pair again.' };
     }
     await connectSubSession({
       sessionId: subId,
       cleanPhone,
-      authDir,
       requestPairingCode: false,
     });
     return { ok: true, message: `Reconnecting +${cleanPhone}...` };
@@ -3394,10 +3266,7 @@ export async function executeSessionAccountAction(
       vipSubSockets.delete(cleanId);
     }
     if (clearSession) {
-      const authDir = path.join(cfg.sessionDir, cleanId);
-      fs.rmSync(authDir, { recursive: true, force: true });
-      deleteAuthBackupFromDb(cleanId);
-      persistedSessionsCache.delete(cleanId);
+      await clearSessionAuth(cleanId);
       pendingFreshPairs.delete(cleanId);
       vipStore.markSessionStatus(cleanId, 'logged_out');
       clearSessionChatData(cleanId);

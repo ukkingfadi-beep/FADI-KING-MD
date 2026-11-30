@@ -17,8 +17,6 @@ function isWritableDir(dirPath: string): boolean {
 
 let cachedPersistentVolumeDir: string | null | undefined;
 let cachedDataDir: string | null = null;
-let cachedSessionDir: string | null = null;
-let sessionsMigrated = false;
 
 export function resolvePersistentVolumeDir(): string | null {
   if (cachedPersistentVolumeDir !== undefined) {
@@ -61,119 +59,11 @@ export function resolveDataDir(): string {
   return cachedDataDir;
 }
 
-function copySessionTreeIfMissing(srcDir: string, destDir: string): boolean {
-  if (!fs.existsSync(path.join(srcDir, 'creds.json'))) return false;
-  if (fs.existsSync(path.join(destDir, 'creds.json'))) return false;
-
-  try {
-    fs.mkdirSync(destDir, { recursive: true });
-    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const srcFile = path.join(srcDir, entry.name);
-      const destFile = path.join(destDir, entry.name);
-      if (!fs.existsSync(destFile)) {
-        fs.copyFileSync(srcFile, destFile);
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function migrateLegacySessionsIfNeeded(targetSessionDir: string): number {
-  if (sessionsMigrated) return 0;
-  sessionsMigrated = true;
-
-  const volumeDir = resolvePersistentVolumeDir();
-  const legacyDirs = Array.from(
-    new Set(
-      [
-        volumeDir ? path.join(volumeDir, 'sessions') : '',
-        path.resolve(process.cwd(), 'database', 'sessions'),
-        path.resolve(process.cwd(), 'auth_info_baileys'),
-      ]
-        .filter(Boolean)
-        .map((d) => path.resolve(d))
-        .filter((d) => d !== path.resolve(targetSessionDir))
-    )
-  );
-
-  let migratedCount = 0;
-  for (const legacyDir of legacyDirs) {
-    if (!fs.existsSync(legacyDir)) continue;
-    try {
-      const entries = fs.readdirSync(legacyDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        if (entry.name !== 'main' && !entry.name.startsWith('vip_')) continue;
-        const copied = copySessionTreeIfMissing(
-          path.join(legacyDir, entry.name),
-          path.join(targetSessionDir, entry.name)
-        );
-        if (copied) migratedCount += 1;
-      }
-    } catch {
-      // Ignore unreadable legacy folder
-    }
-  }
-
-  if (migratedCount > 0) {
-    logger.info(
-      'database',
-      `Migrated ${migratedCount} existing WhatsApp session folder(s) into persistent auth directory ${targetSessionDir}.`
-    );
-  }
-  return migratedCount;
-}
-
 /**
- * Resolves the Baileys authentication directory (`auth_info_baileys`).
- * On Railway or platforms with a persistent volume mount (`RAILWAY_VOLUME_MOUNT_PATH`, `DATA_DIR`, or `/data`),
- * relative paths such as `database/sessions` or `auth_info_baileys` are anchored on the persistent volume
- * so redeploying from GitHub never wipes paired sessions.
+ * Session auth is persisted strictly in MongoDB (`baileys_auth`) — never on local/temp disk directories.
  */
 export function resolveSessionDir(): string {
-  if (cachedSessionDir) return cachedSessionDir;
-
-  const volumeDir = resolvePersistentVolumeDir();
-  const dataDir = resolveDataDir();
-  const cwdRoot = path.resolve(process.cwd());
-  const rawOverride = (process.env.AUTH_DIR || process.env.SESSION_DIR || '').trim();
-
-  let targetDir: string;
-  if (rawOverride && path.isAbsolute(rawOverride)) {
-    const resolvedOverride = path.resolve(rawOverride);
-    const pointsIntoEphemeralCwd =
-      resolvedOverride === cwdRoot || resolvedOverride.startsWith(cwdRoot + path.sep);
-    targetDir =
-      volumeDir && pointsIntoEphemeralCwd
-        ? path.join(volumeDir, 'auth_info_baileys')
-        : resolvedOverride;
-  } else if (volumeDir) {
-    const cleanRel = rawOverride
-      .replace(/^\.[\\/]/, '')
-      .replace(/^database[\\/]/, '')
-      .trim();
-    const folderName =
-      !cleanRel || cleanRel === 'sessions' || cleanRel === 'auth_info_baileys'
-        ? 'auth_info_baileys'
-        : path.basename(cleanRel);
-    targetDir = path.join(volumeDir, folderName);
-  } else if (rawOverride) {
-    const cleanRel = rawOverride.replace(/^\.[\\/]/, '').trim();
-    targetDir =
-      cleanRel === 'database/sessions'
-        ? path.join(dataDir, 'auth_info_baileys')
-        : path.resolve(cwdRoot, cleanRel);
-  } else {
-    targetDir = path.join(dataDir, 'auth_info_baileys');
-  }
-
-  fs.mkdirSync(targetDir, { recursive: true });
-  migrateLegacySessionsIfNeeded(targetDir);
-  cachedSessionDir = path.resolve(targetDir);
-  return cachedSessionDir;
+  return resolveMongoUri() ? 'mongodb://baileys_auth' : 'memory://baileys_auth';
 }
 
 interface FkmdStoreDoc {
@@ -186,16 +76,18 @@ let sqliteDb: DatabaseSync | null = null;
 let pgPool: Pool | null = null;
 let pgReady = false;
 let mongoClient: MongoClient | null = null;
+let mongoDb: ReturnType<MongoClient['db']> | null = null;
 let mongoCollection: Collection<FkmdStoreDoc> | null = null;
 let mongoReady = false;
 let mongoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let mongoConnectInFlight: Promise<ReturnType<MongoClient['db']> | null> | null = null;
 let dbInitialized = false;
 
 const hydrationHooks: Array<() => void> = [];
 const pendingWriteQueue = new Map<string, Promise<void>>();
 const dirtyRemoteKeys = new Set<string>();
 
-function resolveMongoUri(): string {
+export function resolveMongoUri(): string {
   const raw = (
     process.env.MONGODB_URI?.trim() ||
     process.env.MONGO_URL?.trim() ||
@@ -211,6 +103,18 @@ function resolveMongoUri(): string {
     return '';
   }
   return raw;
+}
+
+export function getMongoClient(): MongoClient | null {
+  return mongoClient && mongoReady ? mongoClient : null;
+}
+
+export function getMongoDb(): ReturnType<MongoClient['db']> | null {
+  return mongoDb && mongoReady ? mongoDb : null;
+}
+
+export function isMongoReady(): boolean {
+  return Boolean(mongoDb && mongoReady);
 }
 
 function formatMongoConnectError(err: unknown): string {
@@ -445,7 +349,7 @@ export function migrateLegacyJsonIfMissing<T>(key: string, legacyFilePath: strin
   }
 }
 
-function resolveMongoDbName(mongoUri: string): string {
+export function resolveMongoDbName(mongoUri = resolveMongoUri()): string {
   const explicit = process.env.MONGODB_DB_NAME?.trim();
   if (explicit) return explicit;
   try {
@@ -461,14 +365,14 @@ function resolveMongoDbName(mongoUri: string): string {
 async function tryConnectAndHydrateMongo(
   mongoUri: string,
   db: DatabaseSync,
-  sessionDir: string,
   options?: { silentOnFailure?: boolean }
 ): Promise<number | null> {
   let client: MongoClient | null = null;
   try {
     client = await connectMongoWithFallback(mongoUri);
     const dbName = resolveMongoDbName(mongoUri);
-    const collection = client.db(dbName).collection<FkmdStoreDoc>('fkmd_store');
+    const database = client.db(dbName);
+    const collection = database.collection<FkmdStoreDoc>('fkmd_store');
     await collection.createIndex({ store_key: 1 }, { unique: true });
 
     const remoteDocs = await collection
@@ -532,6 +436,7 @@ async function tryConnectAndHydrateMongo(
     }
 
     mongoClient = client;
+    mongoDb = database;
     mongoCollection = collection;
     mongoReady = true;
     dbInitialized = true;
@@ -539,7 +444,7 @@ async function tryConnectAndHydrateMongo(
     notifyHydrationHooks();
     logger.info(
       'database',
-      `Connected to MongoDB (${dbName}) + local SQLite cache (${remoteDocs.length} record(s) hydrated). Session dir: ${sessionDir}`
+      `Connected to MongoDB (${dbName}) + app state cache (${remoteDocs.length} record(s) hydrated). WhatsApp auth storage: MongoDB "baileys_auth"`
     );
     return remoteDocs.length;
   } catch (err) {
@@ -547,19 +452,38 @@ async function tryConnectAndHydrateMongo(
       await client.close().catch(() => {});
     }
     mongoClient = null;
+    mongoDb = null;
     mongoCollection = null;
     mongoReady = false;
     if (!options?.silentOnFailure) {
       logger.warn(
         'database',
-        `MongoDB unavailable (${formatMongoConnectError(err)}). Using persistent SQLite cache and retrying in background.`
+        `MongoDB unavailable (${formatMongoConnectError(err)}). Retrying MongoDB connection in background.`
       );
     }
     return null;
   }
 }
 
-function scheduleMongoReconnect(mongoUri: string, sessionDir: string): void {
+export async function ensureMongoConnection(options?: {
+  silentOnFailure?: boolean;
+}): Promise<ReturnType<MongoClient['db']> | null> {
+  if (mongoDb && mongoReady) return mongoDb;
+  const mongoUri = resolveMongoUri();
+  if (!mongoUri) return null;
+  if (mongoConnectInFlight) return mongoConnectInFlight;
+
+  mongoConnectInFlight = (async () => {
+    await tryConnectAndHydrateMongo(mongoUri, getSqliteDb(), options);
+    return mongoDb && mongoReady ? mongoDb : null;
+  })().finally(() => {
+    mongoConnectInFlight = null;
+  });
+
+  return mongoConnectInFlight;
+}
+
+function scheduleMongoReconnect(mongoUri: string): void {
   if (mongoReconnectTimer) {
     clearTimeout(mongoReconnectTimer);
     mongoReconnectTimer = null;
@@ -567,14 +491,14 @@ function scheduleMongoReconnect(mongoUri: string, sessionDir: string): void {
   mongoReconnectTimer = setTimeout(() => {
     mongoReconnectTimer = null;
     if (mongoReady) return;
-    void tryConnectAndHydrateMongo(mongoUri, getSqliteDb(), sessionDir, {
+    void tryConnectAndHydrateMongo(mongoUri, getSqliteDb(), {
       silentOnFailure: true,
     }).then((hydrated) => {
       if (hydrated === null && !mongoReady) {
-        scheduleMongoReconnect(mongoUri, sessionDir);
+        scheduleMongoReconnect(mongoUri);
       }
     });
-  }, 60_000);
+  }, 30_000);
   mongoReconnectTimer.unref?.();
 }
 
@@ -592,7 +516,7 @@ export async function initDatabase(): Promise<{
 
   const mongoUri = resolveMongoUri();
   if (mongoUri) {
-    const hydrated = await tryConnectAndHydrateMongo(mongoUri, db, sessionDir);
+    const hydrated = await tryConnectAndHydrateMongo(mongoUri, db);
     if (hydrated !== null) {
       return {
         engine: 'mongodb+sqlite',
@@ -602,7 +526,12 @@ export async function initDatabase(): Promise<{
         hydratedKeys: hydrated,
       };
     }
-    scheduleMongoReconnect(mongoUri, sessionDir);
+    scheduleMongoReconnect(mongoUri);
+  } else {
+    logger.warn(
+      'database',
+      'MONGODB_URI is not configured — WhatsApp sessions will run in memory only and will not survive redeploys until MONGODB_URI is set.'
+    );
   }
 
   const dbUrl = process.env.DATABASE_URL?.trim();
@@ -610,7 +539,7 @@ export async function initDatabase(): Promise<{
     dbInitialized = true;
     logger.info(
       'database',
-      `Persistent SQLite ready at ${path.join(dataDir, 'fadi_bot.db')} | Auth sessions dir: ${sessionDir}`
+      `App store ready (${path.join(dataDir, 'fadi_bot.db')}) | WhatsApp auth mode: ${sessionDir}`
     );
     return {
       engine: 'sqlite',
@@ -720,6 +649,7 @@ export async function closeDatabase(): Promise<void> {
   if (mongoClient) {
     await mongoClient.close().catch(() => {});
     mongoClient = null;
+    mongoDb = null;
     mongoCollection = null;
     mongoReady = false;
   }
@@ -755,85 +685,36 @@ export function getDatabaseStatus(): {
 }
 
 const AUTH_BACKUP_PREFIX = 'auth_backup:';
-const MAX_AUTH_BACKUP_BYTES = 12 * 1024 * 1024;
 
-export async function backupAuthDirToDb(sessionKey: string, authDir: string): Promise<void> {
-  if (!sessionKey || !fs.existsSync(authDir)) return;
+export async function readLegacyAuthBackupsFromDb(): Promise<
+  Array<{ sessionId: string; files: Record<string, string> }>
+> {
+  const out: Array<{ sessionId: string; files: Record<string, string> }> = [];
+  const seen = new Set<string>();
+
   try {
-    const entries = await fs.promises.readdir(authDir, { withFileTypes: true });
-    const files: Record<string, string> = {};
-    const sortedNames = entries
-      .filter((e) => e.isFile() && e.name.endsWith('.json'))
-      .map((e) => e.name)
-      .sort((a, b) => {
-        if (a === 'creds.json') return -1;
-        if (b === 'creds.json') return 1;
-        if (a.startsWith('lid-mapping-') && !b.startsWith('lid-mapping-')) return -1;
-        if (b.startsWith('lid-mapping-') && !a.startsWith('lid-mapping-')) return 1;
-        if (a.startsWith('app-state-sync-') && !b.startsWith('app-state-sync-')) return -1;
-        if (b.startsWith('app-state-sync-') && !a.startsWith('app-state-sync-')) return 1;
-        return a.localeCompare(b);
-      });
-
-    let totalBytes = 0;
-    for (const fileName of sortedNames) {
-      const fullPath = path.join(authDir, fileName);
-      const content = await fs.promises.readFile(fullPath, 'utf-8').catch(() => '');
-      if (!content) continue;
-      const bytes = Buffer.byteLength(content, 'utf-8');
-      if (fileName !== 'creds.json' && totalBytes + bytes > MAX_AUTH_BACKUP_BYTES) {
-        continue;
+    if (mongoCollection && mongoReady) {
+      const docs = await mongoCollection
+        .find(
+          { store_key: { $regex: `^${AUTH_BACKUP_PREFIX}` } },
+          { projection: { _id: 0, store_key: 1, payload: 1 } }
+        )
+        .toArray();
+      for (const doc of docs) {
+        const sessionId = String(doc.store_key || '')
+          .slice(AUTH_BACKUP_PREFIX.length)
+          .trim();
+        const files = (doc.payload as { files?: Record<string, string> } | null)?.files;
+        if (!sessionId || !files?.['creds.json'] || seen.has(sessionId)) continue;
+        seen.add(sessionId);
+        out.push({ sessionId, files });
       }
-      files[fileName] = content;
-      totalBytes += bytes;
-    }
-    if (!files['creds.json']) return;
-    dbSetSync(`${AUTH_BACKUP_PREFIX}${sessionKey}`, {
-      updatedAt: Date.now(),
-      files,
-    });
-  } catch (err) {
-    logger.warn('database', `Auth backup skipped for ${sessionKey}: ${(err as Error).message}`);
-  }
-}
-
-export async function restoreAuthDirsFromDb(sessionDir: string): Promise<number> {
-  let restored = 0;
-  try {
-    const db = getSqliteDb();
-    const rows = db
-      .prepare('SELECT store_key, payload FROM fkmd_store WHERE store_key LIKE ?')
-      .all(`${AUTH_BACKUP_PREFIX}%`) as Array<{ store_key: string; payload: string }>;
-
-    for (const row of rows) {
-      const sessionKey = path.basename(row.store_key.slice(AUTH_BACKUP_PREFIX.length).trim());
-      if (!sessionKey) continue;
-      const targetDir = path.join(sessionDir, sessionKey);
-      const credsPath = path.join(targetDir, 'creds.json');
-      if (fs.existsSync(credsPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(credsPath, 'utf-8')) as { registered?: boolean };
-          if (parsed?.registered) continue;
-        } catch {
-          // Proceed with restore if local creds file is corrupted
-        }
-      }
-
-      const parsed = JSON.parse(row.payload) as { files?: Record<string, string> };
-      if (!parsed?.files?.['creds.json']) continue;
-
-      await fs.promises.mkdir(targetDir, { recursive: true });
-      for (const [fileName, fileContent] of Object.entries(parsed.files)) {
-        const safeName = path.basename(fileName);
-        if (!safeName.endsWith('.json')) continue;
-        await fs.promises.writeFile(path.join(targetDir, safeName), fileContent, 'utf-8');
-      }
-      restored += 1;
     }
   } catch (err) {
-    logger.warn('database', `Auth restore check failed: ${(err as Error).message}`);
+    logger.warn('database', `Legacy MongoDB auth backup read failed: ${(err as Error).message}`);
   }
-  return restored;
+
+  return out;
 }
 
 export function deleteAuthBackupFromDb(sessionKey: string): void {

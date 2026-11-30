@@ -52,6 +52,7 @@ import { anticallStore } from './utils/anticallStore.ts';
 import { crashGuardStore } from './utils/crashGuard.ts';
 import { closeDatabase, flushDatabaseWrites, getDatabaseStatus, initDatabase } from './utils/db.ts';
 import { logger } from './utils/logger.ts';
+import { flushMongoAuthWrites } from './utils/mongoAuthState.ts';
 import { pairingRateLimiter } from './utils/rateLimiter.ts';
 import {
   executeMultiReport,
@@ -98,6 +99,7 @@ const SOURCE_FILES = [
   'utils/reminderStore.ts',
   'utils/geminiService.ts',
   'utils/db.ts',
+  'utils/mongoAuthState.ts',
   'server.ts',
   '.env.example',
   'package.json',
@@ -1491,6 +1493,7 @@ async function startServer(): Promise<void> {
       // Ignore socket close error on shutdown
     }
     try {
+      await flushMongoAuthWrites(1500);
       await flushDatabaseWrites(1500);
       await closeDatabase();
     } catch {
