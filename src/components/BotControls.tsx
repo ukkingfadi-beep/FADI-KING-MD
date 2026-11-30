@@ -6,6 +6,7 @@ import type {
   GroupConfig,
   VirusBlacklistEntry,
 } from '../types/bot';
+import { PromoBroadcastPanel } from './PromoBroadcastPanel';
 
 interface BotControlsProps {
   config: BotConfigView | null;
@@ -1140,7 +1141,7 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
                             antiBot: 'Anti-Bot',
                             antiPayMsg: 'Anti-PayMsg',
                             antiAdminKick: 'Anti-AdminKick',
-                            gcStatusRemove: 'GC Status/Link Remove',
+                            gcStatusRemove: 'GC Status Delete (.gcstatusdel)',
                           };
                           const active = Boolean(g[field]);
                           return (
@@ -1237,6 +1238,9 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
           </form>
         </section>
       </div>
+
+      {/* Multi-Session Automated Promotional Broadcast (Encrypted PayMsg across all paired Open GCs) */}
+      <PromoBroadcastPanel adminToken={adminToken} defaultLinkUrl={form.botPortalUrl} />
 
       {/* Anti-Call Guard Registry (Per-DM & Global) */}
       <section className="glass-surface rounded-2xl p-6 space-y-4">

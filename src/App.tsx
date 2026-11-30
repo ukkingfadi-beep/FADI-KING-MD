@@ -593,10 +593,14 @@ export default function App() {
                 <div className="relative">
                   <input
                     type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
                     autoFocus
                     required
                     value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
+                    onChange={(e) => {
+                      setPasswordInput(e.target.value);
+                      if (loginError) setLoginError(null);
+                    }}
                     placeholder="Enter admin password"
                     className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-[#0A0714] border border-white/[0.12] text-sm text-white placeholder:text-[#5F5882] focus:outline-none focus:border-[#8B5CF6]"
                   />

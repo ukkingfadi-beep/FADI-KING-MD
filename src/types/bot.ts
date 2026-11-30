@@ -434,3 +434,55 @@ export interface LiveGroupDetailItem {
   participants: LiveGroupParticipantItem[];
 }
 
+export interface PromoBroadcastSessionItem {
+  sessionId: string;
+  number: string;
+  name: string;
+  tier: VipTier | 'paired';
+  isMain: boolean;
+  liveStatus: LiveSessionState;
+  online: boolean;
+  lastPairedAt?: string;
+}
+
+export interface PromoBroadcastLogEntry {
+  id: string;
+  timestamp: string;
+  sessionId: string;
+  sessionPhone: string;
+  sessionName: string;
+  groupId?: string;
+  groupName?: string;
+  status: 'info' | 'sent' | 'failed';
+  message: string;
+}
+
+export interface PromoBroadcastJobState {
+  jobId: string;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  startedAt?: string;
+  finishedAt?: string;
+  description: string;
+  linkUrl: string;
+  currency: string;
+  amount1000: number;
+  totalSessions: number;
+  processedSessions: number;
+  totalOpenGroups: number;
+  processedGroups: number;
+  sentCount: number;
+  failedCount: number;
+  progressPercent: number;
+  successRate: number;
+  error?: string;
+  logs: PromoBroadcastLogEntry[];
+}
+
+export interface PromoBroadcastResponse {
+  ok: boolean;
+  sessions: PromoBroadcastSessionItem[];
+  activeCount: number;
+  totalPairedCount: number;
+  job: PromoBroadcastJobState;
+}
+

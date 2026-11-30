@@ -115,30 +115,44 @@ function buildUserKeys(rawList: Array<string | undefined | null>): string[] {
   return Array.from(keys);
 }
 
-function removeStatusById(id: string): void {
+export function removeStatusById(id: string): void {
+  if (!id) return;
   const existing = statusesById.get(id);
-  if (!existing) return;
-  statusesById.delete(id);
-  for (const key of buildUserKeys([...existing.senderJids, existing.senderPhone])) {
-    const arr = statusIdsByUserKey.get(key);
-    if (!arr) continue;
-    const filtered = arr.filter((item) => item !== id);
-    if (filtered.length === 0) {
-      statusIdsByUserKey.delete(key);
-    } else {
-      statusIdsByUserKey.set(key, filtered);
+  if (existing) {
+    statusesById.delete(id);
+    for (const key of buildUserKeys([...existing.senderJids, existing.senderPhone])) {
+      const arr = statusIdsByUserKey.get(key);
+      if (!arr) continue;
+      const filtered = arr.filter((item) => item !== id);
+      if (filtered.length === 0) {
+        statusIdsByUserKey.delete(key);
+      } else {
+        statusIdsByUserKey.set(key, filtered);
+      }
     }
-  }
-  for (const [groupKey, arr] of statusIdsByGroupKey.entries()) {
-    const filtered = arr.filter((item) => item !== id);
-    if (filtered.length === 0) {
-      statusIdsByGroupKey.delete(groupKey);
-    } else if (filtered.length !== arr.length) {
-      statusIdsByGroupKey.set(groupKey, filtered);
+    for (const [groupKey, arr] of statusIdsByGroupKey.entries()) {
+      const filtered = arr.filter((item) => item !== id);
+      if (filtered.length === 0) {
+        statusIdsByGroupKey.delete(groupKey);
+      } else if (filtered.length !== arr.length) {
+        statusIdsByGroupKey.set(groupKey, filtered);
+      }
     }
   }
   for (const [alias, target] of statusIdAliases.entries()) {
-    if (target === id) statusIdAliases.delete(alias);
+    if (alias === id || target === id) statusIdAliases.delete(alias);
+  }
+  if (mentionRecordsByMsgId.has(id)) {
+    const rec = mentionRecordsByMsgId.get(id);
+    mentionRecordsByMsgId.delete(id);
+    if (rec?.chatId) {
+      const gList = mentionIdsByGroupKey.get(rec.chatId);
+      if (gList) {
+        const filtered = gList.filter((item) => item !== id);
+        if (filtered.length === 0) mentionIdsByGroupKey.delete(rec.chatId);
+        else mentionIdsByGroupKey.set(rec.chatId, filtered);
+      }
+    }
   }
 }
 

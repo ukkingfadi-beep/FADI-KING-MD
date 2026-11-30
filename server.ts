@@ -14,10 +14,12 @@ import {
   downloadSessionChatMedia,
   executeSessionAccountAction,
   executeSessionGroupAction,
+  getActivePromoBroadcastSessions,
   getBotSnapshot,
   getLiveControlOverview,
   getLiveStatusMedia,
   getPreferredActiveSocket,
+  getPromoBroadcastState,
   getSessionChatHistory,
   getSessionChatsOverview,
   getSessionGroupDetail,
@@ -32,6 +34,7 @@ import {
   sendSessionLiveMessage,
   shareLiveItemToChat,
   startMainBot,
+  startPromoBroadcastJob,
   syncAutoJoinsAcrossConnectedSessions,
 } from './handlers/connection.ts';
 import { syncGroupAdminSnapshot } from './handlers/group.ts';
@@ -112,7 +115,7 @@ async function startServer(): Promise<void> {
     (process.env.NODE_ENV !== 'production' && !hasExplicitProdPort);
   const port = isDev ? defaultAppPort : hasExplicitProdPort ? envPort : defaultAppPort;
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '35mb' }));
 
   // ============================================================================
@@ -408,9 +411,14 @@ async function startServer(): Promise<void> {
 
   // Admin Authentication
   app.post('/api/admin/login', (req, res) => {
-    const password = String(req.body?.password || '');
+    const password = String(req.body?.password || '').trim();
+    if (!password) {
+      return res.status(400).json({ ok: false, error: 'Admin password is required.' });
+    }
     if (!verifyAdminPassword(password)) {
-      logger.security('adminAuth', `Failed admin login attempt from ${req.ip || 'unknown'}`);
+      const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      const clientIp = forwardedFor || req.ip || 'unknown';
+      logger.warn('adminAuth', `Incorrect admin password submitted from ${clientIp}`);
       return res.status(401).json({ ok: false, error: 'Incorrect admin password.' });
     }
     const session = createAdminSession();
@@ -1059,6 +1067,26 @@ async function startServer(): Promise<void> {
     }
     const result = await sendDashboardBroadcast(text);
     res.json(result);
+  });
+
+  app.get('/api/admin/promo-broadcast', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const sessionsData = getActivePromoBroadcastSessions();
+    const job = getPromoBroadcastState();
+    res.json({ ok: true, ...sessionsData, job });
+  });
+
+  app.post('/api/admin/promo-broadcast', requireAdmin, (req, res) => {
+    const result = startPromoBroadcastJob({
+      description: typeof req.body?.description === 'string' ? req.body.description : '',
+      linkUrl: typeof req.body?.linkUrl === 'string' ? req.body.linkUrl : '',
+      currency: typeof req.body?.currency === 'string' ? req.body.currency : 'USD',
+      amount: req.body?.amount,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ ok: false, error: result.error });
+    }
+    return res.json({ ok: true, job: result.job });
   });
 
   // Live Chat & Full User WhatsApp / Group Admin Control (Admin Only)

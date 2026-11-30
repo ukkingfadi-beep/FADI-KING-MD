@@ -42,6 +42,7 @@ import {
 import {
   extractBodyText,
   extractChannelTargets,
+  extractFirstUrl,
   extractGroupInviteCode,
   extractGroupInviteCodes,
   findParticipant,
@@ -67,6 +68,7 @@ import {
   precacheViewOnceMedia,
   recordUnavailableViewOnceKey,
   registerSocketPlaceholderCache,
+  sendEncryptedPayMessage,
   sendImmediateViewOncePdo,
 } from '../utils/mediaHelper.ts';
 import { getRandomDelayMs } from '../utils/rateLimiter.ts';
@@ -1787,6 +1789,450 @@ export async function sendDashboardBroadcast(text: string): Promise<{
     total: targetJids.length,
     message: `Delivered safely to ${sent}/${targetJids.length} groups (${cfg.broadcastDelayMinMs}-${cfg.broadcastDelayMaxMs}ms random delay, cap ${cfg.maxBroadcastTargets}).`,
   };
+}
+
+export interface PromoBroadcastSessionItem {
+  sessionId: string;
+  number: string;
+  name: string;
+  tier: VipTier | 'paired';
+  isMain: boolean;
+  liveStatus: LiveSessionState;
+  online: boolean;
+  lastPairedAt?: string;
+}
+
+export interface PromoBroadcastLogEntry {
+  id: string;
+  timestamp: string;
+  sessionId: string;
+  sessionPhone: string;
+  sessionName: string;
+  groupId?: string;
+  groupName?: string;
+  status: 'info' | 'sent' | 'failed';
+  message: string;
+}
+
+export interface PromoBroadcastJobState {
+  jobId: string;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  startedAt?: string;
+  finishedAt?: string;
+  description: string;
+  linkUrl: string;
+  currency: string;
+  amount1000: number;
+  totalSessions: number;
+  processedSessions: number;
+  totalOpenGroups: number;
+  processedGroups: number;
+  sentCount: number;
+  failedCount: number;
+  progressPercent: number;
+  successRate: number;
+  error?: string;
+  logs: PromoBroadcastLogEntry[];
+}
+
+export interface PromoBroadcastTargetSocket {
+  sessionId: string;
+  phone: string;
+  name: string;
+  sock: WASocket;
+}
+
+const MAX_PROMO_LOGS = 250;
+
+let promoBroadcastState: PromoBroadcastJobState = {
+  jobId: '',
+  status: 'idle',
+  description: '',
+  linkUrl: '',
+  currency: 'USD',
+  amount1000: 375_000,
+  totalSessions: 0,
+  processedSessions: 0,
+  totalOpenGroups: 0,
+  processedGroups: 0,
+  sentCount: 0,
+  failedCount: 0,
+  progressPercent: 0,
+  successRate: 0,
+  logs: [],
+};
+
+function pushPromoLog(
+  state: PromoBroadcastJobState,
+  entry: Omit<PromoBroadcastLogEntry, 'id' | 'timestamp'>
+): void {
+  state.logs.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  });
+  if (state.logs.length > MAX_PROMO_LOGS) {
+    state.logs.length = MAX_PROMO_LOGS;
+  }
+}
+
+function recomputePromoMetrics(state: PromoBroadcastJobState): void {
+  const attempts = state.sentCount + state.failedCount;
+  state.successRate = attempts > 0 ? Math.round((state.sentCount / attempts) * 100) : 0;
+  if (state.status === 'completed') {
+    state.progressPercent = 100;
+  } else if (state.totalOpenGroups > 0) {
+    state.progressPercent = Math.min(
+      99,
+      Math.round((state.processedGroups / state.totalOpenGroups) * 100)
+    );
+  } else if (state.totalSessions > 0) {
+    state.progressPercent = Math.min(
+      99,
+      Math.round((state.processedSessions / state.totalSessions) * 100)
+    );
+  } else {
+    state.progressPercent = 0;
+  }
+}
+
+export function normalizePromoBroadcastPayload(input: {
+  description?: string;
+  linkUrl?: string;
+  currency?: string;
+  amount?: number | string;
+}): {
+  ok: true;
+  description: string;
+  linkUrl: string;
+  finalText: string;
+  currency: string;
+  amount1000: number;
+} | { ok: false; error: string } {
+  const rawDesc = String(input.description || '').trim();
+  const rawLink = String(input.linkUrl || '').trim();
+
+  let linkUrl = rawLink;
+  if (linkUrl && !/^https?:\/\//i.test(linkUrl)) {
+    linkUrl = `https://${linkUrl}`;
+  }
+  if (!linkUrl && rawDesc) {
+    const detected = extractFirstUrl(rawDesc);
+    if (detected) {
+      linkUrl = /^https?:\/\//i.test(detected) ? detected : `https://${detected}`;
+    }
+  }
+
+  let finalText = '';
+  if (rawDesc && linkUrl) {
+    finalText = rawDesc.includes(linkUrl) || (rawLink && rawDesc.includes(rawLink))
+      ? rawDesc
+      : `${rawDesc}\n\n${linkUrl}`;
+  } else if (rawDesc) {
+    finalText = rawDesc;
+  } else if (linkUrl) {
+    finalText = linkUrl;
+  }
+
+  if (!finalText) {
+    return { ok: false, error: 'Please enter a promotional message or board link.' };
+  }
+
+  const rawCurrency = String(input.currency || 'USD').trim().toUpperCase();
+  const currency = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'USD';
+  const parsedAmt = Number(input.amount);
+  const amount1000 =
+    Number.isFinite(parsedAmt) && parsedAmt >= 1
+      ? Math.round(parsedAmt * 1000)
+      : 375_000;
+
+  return {
+    ok: true,
+    description: rawDesc,
+    linkUrl,
+    finalText,
+    currency,
+    amount1000,
+  };
+}
+
+export function getActivePromoBroadcastSessions(): {
+  sessions: PromoBroadcastSessionItem[];
+  activeCount: number;
+  totalPairedCount: number;
+} {
+  const overview = getLiveControlOverview();
+  const sessions: PromoBroadcastSessionItem[] = [];
+
+  for (const user of overview.users) {
+    const sid = user.sessionId || '';
+    if (!sid && user.liveStatus === 'not_paired') continue;
+
+    const isMain = sid === 'main';
+    let online = false;
+    if (isMain) {
+      online = Boolean(mainSock && botState.status === 'connected' && !isSocketWsDead(mainSock));
+    } else if (sid) {
+      const subEntry = vipSubSockets.get(sid) || vipSubSockets.get(`vip_${user.number}`);
+      online = Boolean(
+        subEntry && subEntry.info.status === 'connected' && !isSocketWsDead(subEntry.sock)
+      );
+    }
+
+    sessions.push({
+      sessionId: sid || `vip_${user.number}`,
+      number: user.number,
+      name: user.name,
+      tier: user.tier,
+      isMain,
+      liveStatus: online ? 'active' : user.liveStatus,
+      online,
+      lastPairedAt: user.lastPairedAt,
+    });
+  }
+
+  sessions.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  const activeCount = sessions.filter((s) => s.online).length;
+  return {
+    sessions,
+    activeCount,
+    totalPairedCount: sessions.length,
+  };
+}
+
+export function collectConnectedBroadcastTargets(): PromoBroadcastTargetSocket[] {
+  const targets: PromoBroadcastTargetSocket[] = [];
+  const seenPhones = new Set<string>();
+
+  if (mainSock && botState.status === 'connected' && !isSocketWsDead(mainSock)) {
+    const phone =
+      normalizePhone(botState.connectedUser?.phone || jidUserPart(mainSock.user?.id || '')) ||
+      loadConfig().ownerNumber;
+    if (phone) seenPhones.add(phone);
+    targets.push({
+      sessionId: 'main',
+      phone,
+      name: botState.connectedUser?.name || loadConfig().botName,
+      sock: mainSock,
+    });
+  }
+
+  for (const [sessionId, entry] of vipSubSockets.entries()) {
+    if (entry.info.status !== 'connected' || isSocketWsDead(entry.sock)) continue;
+    const phone = normalizePhone(
+      entry.info.connectedUser?.phone || entry.info.phone || jidUserPart(entry.sock.user?.id || '')
+    );
+    if (phone && seenPhones.has(phone)) continue;
+    if (phone) seenPhones.add(phone);
+    targets.push({
+      sessionId,
+      phone,
+      name: entry.info.connectedUser?.name || `+${phone}`,
+      sock: entry.sock,
+    });
+  }
+
+  return targets;
+}
+
+export async function executeMultiSessionPromoBroadcast(
+  targets: PromoBroadcastTargetSocket[],
+  payload: {
+    finalText: string;
+    linkUrl: string;
+    currency: string;
+    amount1000: number;
+  },
+  state: PromoBroadcastJobState,
+  delayRangeMs: [number, number] = [450, 800]
+): Promise<PromoBroadcastJobState> {
+  // Phase 1: Discover open groups across all active paired sessions
+  const discoveredByTarget = await Promise.all(
+    targets.map(async (target) => {
+      try {
+        const groupsMap = await target.sock.groupFetchAllParticipating();
+        const openGroups = Object.values(groupsMap).filter(
+          (g) => !g.announce && !g.isCommunityAnnounce
+        );
+        state.totalOpenGroups += openGroups.length;
+        pushPromoLog(state, {
+          sessionId: target.sessionId,
+          sessionPhone: target.phone,
+          sessionName: target.name,
+          status: 'info',
+          message: `Found ${openGroups.length} open group${openGroups.length === 1 ? '' : 's'} (out of ${Object.keys(groupsMap).length} total groups).`,
+        });
+        return { target, openGroups };
+      } catch (err) {
+        pushPromoLog(state, {
+          sessionId: target.sessionId,
+          sessionPhone: target.phone,
+          sessionName: target.name,
+          status: 'failed',
+          message: `Failed loading groups: ${(err as Error).message}`,
+        });
+        return { target, openGroups: [] as Array<{ id: string; subject?: string }> };
+      }
+    })
+  );
+
+  // Phase 2: Dispatch encrypted PayMsg across sessions (concurrency 3, safe anti-ban spacing per session)
+  const queue = [...discoveredByTarget];
+  const workerCount = Math.min(3, Math.max(1, queue.length));
+
+  const runWorker = async () => {
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (!next) break;
+      const { target, openGroups } = next;
+
+      for (let i = 0; i < openGroups.length; i += 1) {
+        const gc = openGroups[i];
+        try {
+          const res = await sendEncryptedPayMessage(target.sock, {
+            chatId: gc.id,
+            finalText: payload.finalText,
+            linkUrl: payload.linkUrl || undefined,
+            currency: payload.currency,
+            amount1000: payload.amount1000,
+          });
+          if (res.keyId) {
+            vipStore.registerProtectedPost(res.keyId, gc.id, res.finalText, 0, {
+              currency: res.currency,
+              amount1000: res.amount1000,
+              finalText: res.finalText,
+              linkUrl: res.linkUrl,
+              requestFrom: res.requestFrom,
+            });
+          }
+          state.sentCount += 1;
+          state.processedGroups += 1;
+          recomputePromoMetrics(state);
+          pushPromoLog(state, {
+            sessionId: target.sessionId,
+            sessionPhone: target.phone,
+            sessionName: target.name,
+            groupId: gc.id,
+            groupName: gc.subject || gc.id,
+            status: 'sent',
+            message: `Encrypted PayMsg sent to "${gc.subject || gc.id}"`,
+          });
+        } catch (err) {
+          state.failedCount += 1;
+          state.processedGroups += 1;
+          recomputePromoMetrics(state);
+          pushPromoLog(state, {
+            sessionId: target.sessionId,
+            sessionPhone: target.phone,
+            sessionName: target.name,
+            groupId: gc.id,
+            groupName: gc.subject || gc.id,
+            status: 'failed',
+            message: `Failed "${gc.subject || gc.id}": ${(err as Error).message}`,
+          });
+        }
+
+        if (i < openGroups.length - 1) {
+          const [minD, maxD] = delayRangeMs;
+          const waitMs = maxD > minD ? minD + Math.floor(Math.random() * (maxD - minD)) : minD;
+          if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+
+      state.processedSessions += 1;
+      recomputePromoMetrics(state);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  state.status = 'completed';
+  state.finishedAt = new Date().toISOString();
+  recomputePromoMetrics(state);
+  return state;
+}
+
+export function getPromoBroadcastState(): PromoBroadcastJobState {
+  return {
+    ...promoBroadcastState,
+    logs: [...promoBroadcastState.logs],
+  };
+}
+
+export function startPromoBroadcastJob(input: {
+  description?: string;
+  linkUrl?: string;
+  currency?: string;
+  amount?: number | string;
+}): { ok: true; job: PromoBroadcastJobState } | { ok: false; statusCode: number; error: string } {
+  if (promoBroadcastState.status === 'running') {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'A promotional broadcast is already running. Wait for it to finish.',
+    };
+  }
+
+  const normalized = normalizePromoBroadcastPayload(input);
+  if (!normalized.ok) {
+    return { ok: false, statusCode: 400, error: normalized.error };
+  }
+
+  const targets = collectConnectedBroadcastTargets();
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'No active paired WhatsApp sessions are online right now.',
+    };
+  }
+
+  const jobId = `promo_${Date.now().toString(36)}`;
+  promoBroadcastState = {
+    jobId,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    description: normalized.description,
+    linkUrl: normalized.linkUrl,
+    currency: normalized.currency,
+    amount1000: normalized.amount1000,
+    totalSessions: targets.length,
+    processedSessions: 0,
+    totalOpenGroups: 0,
+    processedGroups: 0,
+    sentCount: 0,
+    failedCount: 0,
+    progressPercent: 0,
+    successRate: 0,
+    logs: [],
+  };
+
+  pushPromoLog(promoBroadcastState, {
+    sessionId: 'system',
+    sessionPhone: '-',
+    sessionName: 'Broadcast Engine',
+    status: 'info',
+    message: `Started encrypted PayMsg broadcast across ${targets.length} active paired session${targets.length === 1 ? '' : 's'}.`,
+  });
+
+  void executeMultiSessionPromoBroadcast(targets, normalized, promoBroadcastState).catch((err) => {
+    promoBroadcastState.status = 'failed';
+    promoBroadcastState.finishedAt = new Date().toISOString();
+    promoBroadcastState.error = (err as Error).message || 'Promo broadcast failed.';
+    pushPromoLog(promoBroadcastState, {
+      sessionId: 'system',
+      sessionPhone: '-',
+      sessionName: 'Broadcast Engine',
+      status: 'failed',
+      message: `Broadcast aborted: ${promoBroadcastState.error}`,
+    });
+  });
+
+  return { ok: true, job: getPromoBroadcastState() };
 }
 
 let watchdogTimer: NodeJS.Timeout | null = null;

@@ -1358,7 +1358,7 @@ export const groupCommands: BotCommand[] = [
         `• Anti-Forward: ${cfg.antiForward ? 'ON' : 'OFF'} | Anti-Media: ${cfg.antiMedia ? 'ON' : 'OFF'}`,
         `• Anti-Sticker: ${cfg.antiSticker ? 'ON' : 'OFF'} | Anti-Bot: ${cfg.antiBot ? 'ON' : 'OFF'}`,
         `• Anti-PayMsg: ${cfg.antiPayMsg ? 'ON' : 'OFF'} | Anti-Mention Status: ${cfg.antiStatusMention ? 'ON' : 'OFF'}`,
-        `• GC Status/Link Remove: ${cfg.gcStatusRemove ? 'ON' : 'OFF'} | Antidelete: ${cfg.antidelete ? 'ON' : 'OFF'}`,
+        `• GC Status Delete (.gcstatusdel): ${cfg.gcStatusRemove ? 'ON' : 'OFF'} | Antidelete: ${cfg.antidelete ? 'ON' : 'OFF'}`,
         `• Welcome: ${cfg.welcome ? 'ON' : 'OFF'} | Welcome Card: ${cfg.welcomeImg ? 'ON' : 'OFF'} | Goodbye: ${cfg.goodbye ? 'ON' : 'OFF'}`,
         ...(meta.desc ? ['', `*Description:*\n${meta.desc.slice(0, 300)}`] : []),
       ].join('\n');
@@ -2291,11 +2291,11 @@ export const groupCommands: BotCommand[] = [
       ),
   },
   {
-    name: 'gcremove',
-    aliases: ['gcstatusremove', 'gcrm', 'gcstatusrem', 'statuslinkremove', 'nogcstatus'],
+    name: 'gcstatusdel',
+    aliases: ['gcremove', 'gcstatusremove', 'gcrm', 'gcstatusrem', 'statuslinkremove', 'nogcstatus'],
     category: 'group',
-    description: 'Group mein link ya group status mention karne wale member ka message delete + 3 warnings ke baad remove kare',
-    usage: 'gcremove <on|delete|warn|kick|off>',
+    description: 'Har warning (1/2/3) par group status aur link immediately delete kare aur 3 warnings ke baad member remove kare',
+    usage: 'gcstatusdel <on|delete|warn|kick|off>',
     groupOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) => {
@@ -2325,14 +2325,14 @@ export const groupCommands: BotCommand[] = [
         const statusText = !currentCfg.gcStatusRemove
           ? 'OFF'
           : currentCfg.gcStatusRemoveMode === 'kick'
-            ? 'ON (Delete + Instant Kick)'
-            : 'ON (Delete + 3-Warn Auto Kick)';
+            ? 'ON (Status & Link Delete + Instant Kick)'
+            : 'ON (Warning 1, 2, 3 Status & Link Delete + 3-Warn Auto Kick)';
         const msg = [
-          `🛡️ *GC Status & Link Remove* is currently *${statusText}* in this group.`,
+          `🛡️ *GC Status & Link Delete (.gcstatusdel)* is currently *${statusText}* in this group.`,
           `Usage:`,
-          `• \`${ctx.prefix}gcremove on\` (or \`delete\` / \`warn\`) — Delete GC status & links + 3 warnings before auto-kick`,
-          `• \`${ctx.prefix}gcremove kick\` — Delete GC status & links + instant kick`,
-          `• \`${ctx.prefix}gcremove off\` — Turn off`,
+          `• \`${ctx.prefix}gcstatusdel on\` (or \`delete\` / \`warn\`) — Delete GC status & links on Warning 1, 2 & 3 (auto-kick on 3rd warning)`,
+          `• \`${ctx.prefix}gcstatusdel kick\` — Delete GC status & links + instant kick`,
+          `• \`${ctx.prefix}gcstatusdel off\` — Turn off`,
         ].join('\n');
         await ctx.reply(msg);
         return msg;
@@ -2340,7 +2340,7 @@ export const groupCommands: BotCommand[] = [
 
       if (hasOff) {
         vipStore.updateGroupConfig(ctx.chatId, { gcStatusRemove: false });
-        const msg = '⚪ *GC Status & Link Remove turned OFF* for this group.';
+        const msg = '⚪ *GC Status & Link Delete (.gcstatusdel) turned OFF* for this group.';
         await ctx.reply(msg);
         return msg;
       }
@@ -2353,8 +2353,8 @@ export const groupCommands: BotCommand[] = [
 
       const msg =
         mode === 'kick'
-          ? `🛡️ *GC Status & Link Remove turned ON (Delete + Instant Kick)*.\nAny non-admin link or group status mention will be deleted immediately and the sender removed.`
-          : `🛡️ *GC Status & Link Remove turned ON (Delete + 3-Warn Auto Kick)*.\nAny non-admin link or group status mention will be deleted immediately with a warning (auto-kick after 3 warnings).`;
+          ? `🛡️ *GC Status & Link Delete (.gcstatusdel) turned ON (Instant Kick)*.\nAny non-admin link or group status will be deleted immediately and the sender removed.`
+          : `🛡️ *GC Status & Link Delete (.gcstatusdel) turned ON (Warn 1/2/3 + Status Delete)*.\nWarning 1, 2 & 3 will each remove the group status & link immediately, and 3rd warning removes the member.`;
       await ctx.reply(msg);
       return msg;
     },

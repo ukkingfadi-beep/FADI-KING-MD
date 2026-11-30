@@ -37,6 +37,7 @@ import {
   getStatusMentionMeta,
   hasGroupStatusMedia,
   isStatusMentionStubMessage,
+  removeStatusById,
 } from '../utils/statusStore.ts';
 
 const LINK_REGEX =
@@ -1299,6 +1300,7 @@ async function relayGroupStatusRevokeStanza(
     const built = generateWAMessageFromContent(cleanChatId, revokeProto, { userJid });
     await sock.relayMessage(cleanChatId, built.message!, {
       messageId: built.key.id!,
+      useCachedGroupMetadata: true,
       additionalAttributes: {
         edit: targetKey.fromMe ? '7' : '8',
       },
@@ -1443,6 +1445,10 @@ async function deleteOffendingGroupMessage(
   }
 
   const results = await Promise.allSettled(revokePromises);
+  if (isStatusPayload || revokeTargets.some((t) => t.isGroupStatus)) {
+    removeStatusById(msgId);
+    for (const t of revokeTargets) removeStatusById(t.id);
+  }
   return results.some(
     (r) => r.status === 'fulfilled' && r.value !== false
   );
@@ -1777,7 +1783,7 @@ export async function enforceGcStatusRemove(
       delete gcStatusWarnings[warnKey];
       vipStore.updateGroupConfig(chatId, { gcStatusWarnings });
       await sock.sendMessage(chatId, {
-        text: `🚫 *GC Status/Link Warning 3/3 — Removed*\n@${senderDisplay} reached 3 warnings for sending a ${violationLabel} and has been automatically removed.`,
+        text: `🚫 *GC Status/Link Warning 3/3 — Removed*\n@${senderDisplay} reached 3 warnings for sending a ${violationLabel}. Status & message deleted and member removed.`,
         mentions: [senderJid],
       });
       await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
@@ -1786,8 +1792,12 @@ export async function enforceGcStatusRemove(
     } else {
       gcStatusWarnings[warnKey] = count;
       vipStore.updateGroupConfig(chatId, { gcStatusWarnings });
+      const remainMsg =
+        count === 1
+          ? '2 warnings remaining before removal'
+          : 'final warning — next violation removes you';
       await sock.sendMessage(chatId, {
-        text: `⚠️ *GC Status/Link Warning ${count}/3*\n@${senderDisplay}, sending links or group statuses is not allowed here. Message & status deleted (after 3 warnings you will be removed).`,
+        text: `⚠️ *GC Status/Link Warning ${count}/3*\n@${senderDisplay}, sending links or group statuses is not allowed here. Status & message deleted (${remainMsg}).`,
         mentions: [senderJid],
       });
       logger.security('gcStatusRemove', `Deleted ${violationLabel} & issued warning ${count}/3 to +${senderDisplay} in ${chatId}`);

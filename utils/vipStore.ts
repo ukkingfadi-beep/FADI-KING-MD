@@ -973,10 +973,10 @@ export const vipStore = {
       ...(paymsg ? { paymsg } : {}),
     };
     const keys = Object.keys(protectedPostsCache);
-    if (keys.length > 400) {
+    if (keys.length > 2000) {
       keys
         .sort((a, b) => protectedPostsCache![a].createdAt - protectedPostsCache![b].createdAt)
-        .slice(0, keys.length - 400)
+        .slice(0, keys.length - 2000)
         .forEach((k) => {
           delete protectedPostsCache![k];
         });
