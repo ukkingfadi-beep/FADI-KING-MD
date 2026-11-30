@@ -7,6 +7,7 @@ import {
   extractRawTargetCandidates,
   getBotJids,
   getCachedGroupMetadata,
+  getGroupMetadataFromCacheOnly,
   hasValidMediaPayload,
   isLidUser,
   jidUserPart,
@@ -19,6 +20,7 @@ import { logger } from '../utils/logger.ts';
 import { dispatchOpenGcPayMessage } from '../handlers/group.ts';
 import {
   applyBassBoostEffect,
+  cacheRecoveredViewOnceBuffer,
   clearSocketPlaceholderCacheEntry,
   convertAudioPartsToWhatsAppVoice,
   convertMediaToWebpSticker,
@@ -33,6 +35,7 @@ import {
   inspectWebpStickerBuffer,
   isFfmpegAvailable,
   mergePayMessageInputs,
+  recordUnavailableViewOnceKey,
   sendEncryptedPayMessage,
   sendImmediateViewOncePdo,
   synthesizeTtsVoiceNote,
@@ -952,26 +955,40 @@ export const mediaCommands: BotCommand[] = [
 
       const botJids = await getBotJids(ctx.sock);
       const botUserParts = new Set(botJids.map((b) => jidUserPart(b)).filter(Boolean));
-      let quotedParticipant = ctxInfo?.participant || undefined;
+      const quotedParticipant = ctxInfo?.participant || undefined;
 
-      // Resolve quotedParticipant LID -> PN too for accurate fromMe detection
+      // Resolve quotedParticipant bidirectionally (LID <-> PN) + cached group participants
       let quotedParticipantAlt: string | undefined;
-      if (
-        quotedParticipant &&
-        isLidUser(quotedParticipant) &&
-        ctx.sock.signalRepository?.lidMapping?.getPNForLID
-      ) {
+      if (quotedParticipant) {
         try {
-          const pn = await ctx.sock.signalRepository.lidMapping.getPNForLID(
-            normalizeBareJid(quotedParticipant)
-          );
-          if (pn) quotedParticipantAlt = normalizeBareJid(pn);
+          const barePart = normalizeBareJid(quotedParticipant);
+          if (isLidUser(barePart) && ctx.sock.signalRepository?.lidMapping?.getPNForLID) {
+            const pn = await ctx.sock.signalRepository.lidMapping.getPNForLID(barePart);
+            if (pn) quotedParticipantAlt = normalizeBareJid(pn);
+          } else if (!isLidUser(barePart) && ctx.sock.signalRepository?.lidMapping?.getLIDForPN) {
+            const lid = await ctx.sock.signalRepository.lidMapping.getLIDForPN(barePart);
+            if (lid) quotedParticipantAlt = normalizeBareJid(lid);
+          }
         } catch {
-          // Ignore LID lookup errors
+          // Ignore LID/PN mapping errors
+        }
+
+        if (!quotedParticipantAlt && ctx.isGroup) {
+          const cachedMeta = await getGroupMetadataFromCacheOnly(ctx.chatId, true);
+          const matchedP = cachedMeta?.participants?.find((p) =>
+            participantMatchesAny(p, [quotedParticipant])
+          );
+          if (matchedP) {
+            const altCand = [matchedP.id, matchedP.lid, matchedP.phoneNumber]
+              .filter((v): v is string => Boolean(v))
+              .map((v) => normalizeBareJid(v))
+              .find((v) => v !== normalizeBareJid(quotedParticipant));
+            if (altCand) quotedParticipantAlt = altCand;
+          }
         }
       }
 
-      const unavailRecord = stanzaId ? getUnavailableViewOnceRecord(stanzaId) : undefined;
+      let unavailRecord = stanzaId ? getUnavailableViewOnceRecord(stanzaId) : undefined;
       const isSelfChat =
         !ctx.isGroup &&
         (botUserParts.has(jidUserPart(ctx.chatId)) ||
@@ -1028,13 +1045,26 @@ export const mediaCommands: BotCommand[] = [
         }
       }
 
-      // 3. On-demand instant PDO placeholder resend request across PN/LID key variants
+      // 3. On-demand PDO placeholder resend + ON_DEMAND History Sync across PN/LID key variants
       if (
         stanzaId &&
         (!inner || !hasValidMediaPayload(unwrapViewOnce(inner) || unwrapMessage(inner) || inner)) &&
         (typeof ctx.sock.sendPeerDataOperationMessage === 'function' ||
           typeof ctx.sock.requestPlaceholderResend === 'function')
       ) {
+        // Ensure unavailableViewOnceKeys tracks stanzaId even if Baileys dropped initial fanout
+        recordUnavailableViewOnceKey(
+          {
+            ...sourceKey,
+            ...(quotedParticipantAlt ? { participantAlt: quotedParticipantAlt } : {}),
+            ...(remoteJidAlt ? { remoteJidAlt } : {}),
+          },
+          {
+            timestampSec: ctx.msg.messageTimestamp ? Number(ctx.msg.messageTimestamp) : undefined,
+          }
+        );
+        unavailRecord = getUnavailableViewOnceRecord(stanzaId);
+
         const pdoCandidates: WAMessageKey[] = [];
         const seenPdo = new Set<string>();
         const pushPdoKey = (k: WAMessageKey | undefined) => {
@@ -1055,6 +1085,14 @@ export const mediaCommands: BotCommand[] = [
           id: stanzaId,
           ...(quotedParticipant ? { participant: quotedParticipant } : {}),
         });
+        if (quotedParticipantAlt) {
+          pushPdoKey({
+            remoteJid: ctx.chatId,
+            fromMe: quotedFromBot,
+            id: stanzaId,
+            participant: quotedParticipantAlt,
+          });
+        }
         if (remoteJidAlt) {
           pushPdoKey({
             remoteJid: remoteJidAlt,
@@ -1087,8 +1125,9 @@ export const mediaCommands: BotCommand[] = [
           await sendImmediateViewOncePdo(ctx.sock, pdoCandidates);
         }
 
+        let triedHistorySync = false;
         let triedBackupPdo = false;
-        for (let attempt = 0; attempt < 22; attempt += 1) {
+        for (let attempt = 0; attempt < 24; attempt += 1) {
           await new Promise((r) => setTimeout(r, 250));
           await waitForViewOnceInflight(stanzaId);
           const preCachedAfterPdo = getCachedViewOnceMedia(ctx.chatId, stanzaId);
@@ -1102,18 +1141,34 @@ export const mediaCommands: BotCommand[] = [
             sourceKey = hit.key;
             break;
           }
-          if (!triedBackupPdo && attempt === 8 && pdoCandidates.length > 0) {
+
+          if (
+            !triedHistorySync &&
+            attempt === 4 &&
+            pdoCandidates.length > 0 &&
+            typeof ctx.sock.fetchMessageHistory === 'function'
+          ) {
+            triedHistorySync = true;
+            const historyTsMs =
+              (unavailRecord?.timestampSec || Number(ctx.msg.messageTimestamp || 0) || Math.floor(Date.now() / 1000)) *
+              1000;
+            void ctx.sock.fetchMessageHistory(8, pdoCandidates[0], historyTsMs).catch(() => {});
+          }
+
+          if (!triedBackupPdo && attempt === 9 && pdoCandidates.length > 0) {
             triedBackupPdo = true;
             await clearSocketPlaceholderCacheEntry(ctx.sock, stanzaId);
-            if (typeof ctx.sock.requestPlaceholderResend === 'function') {
-              try {
-                await ctx.sock.requestPlaceholderResend(pdoCandidates[0]);
-              } catch {
-                // Ignore PDO fallback error
-              }
-            } else {
-              await sendImmediateViewOncePdo(ctx.sock, pdoCandidates);
+            if (pdoCandidates.length > 2) {
+              await sendImmediateViewOncePdo(ctx.sock, pdoCandidates.slice(1));
             }
+            if (typeof ctx.sock.requestPlaceholderResend === 'function') {
+              void ctx.sock.requestPlaceholderResend(pdoCandidates[0]).catch(() => {});
+            }
+          }
+
+          unavailRecord = getUnavailableViewOnceRecord(stanzaId);
+          if (unavailRecord?.pdoStatus === 'rejected' && attempt >= 12) {
+            break;
           }
         }
       }
@@ -1132,13 +1187,26 @@ export const mediaCommands: BotCommand[] = [
         return msg;
       }
 
+      const extractQuotedThumbnail = (): Buffer | undefined => {
+        const candidates = [
+          unwrappedInner.imageMessage?.jpegThumbnail,
+          unwrappedInner.videoMessage?.jpegThumbnail,
+          unwrappedInner.ptvMessage?.jpegThumbnail,
+          rawQuoted?.imageMessage?.jpegThumbnail,
+          rawQuoted?.videoMessage?.jpegThumbnail,
+          rawQuoted?.viewOnceMessageV2?.message?.imageMessage?.jpegThumbnail,
+          rawQuoted?.viewOnceMessage?.message?.imageMessage?.jpegThumbnail,
+        ];
+        for (const c of candidates) {
+          const buf = extractBinaryBuffer(c);
+          if (buf && buf.length >= 48) return buf;
+        }
+        return undefined;
+      };
+
       if (!hasValidMediaPayload(unwrappedInner)) {
-        const thumbBuf = extractBinaryBuffer(
-          unwrappedInner.imageMessage?.jpegThumbnail ||
-            unwrappedInner.videoMessage?.jpegThumbnail ||
-            unwrappedInner.ptvMessage?.jpegThumbnail
-        );
-        if (thumbBuf && thumbBuf.length >= 150) {
+        const thumbBuf = extractQuotedThumbnail();
+        if (thumbBuf) {
           await sendRecoveredMedia({
             type: 'image',
             buffer: thumbBuf,
@@ -1150,7 +1218,7 @@ export const mediaCommands: BotCommand[] = [
         }
 
         const msg = unavailRecord
-          ? 'WhatsApp withheld this View-Once photo/media key from linked Web sessions (`view_once_unavailable_fanout`) and the primary phone did not resend it.'
+          ? 'WhatsApp ne is View-Once media ki decryption key linked Web session se server par block ki hui hai (`view_once_unavailable_fanout`) aur primary phone ne resend nahi ki.'
           : 'This View-Once media key was stripped or expired before arrival (not recoverable on linked Web sessions).';
         await ctx.reply(msg);
         return msg;
@@ -1162,8 +1230,7 @@ export const mediaCommands: BotCommand[] = [
           message: unwrappedInner,
         };
         const buffer = await downloadMessageMedia(ctx.sock, targetInfo);
-
-        await sendRecoveredMedia({
+        const mediaMeta = {
           type,
           buffer,
           caption: unwrappedInner.imageMessage?.caption || unwrappedInner.videoMessage?.caption || undefined,
@@ -1179,9 +1246,25 @@ export const mediaCommands: BotCommand[] = [
             unwrappedInner.videoMessage?.seconds ||
             unwrappedInner.ptvMessage?.seconds ||
             undefined,
-        });
+        };
+        if (cacheLookupId) {
+          cacheRecoveredViewOnceBuffer(ctx.chatId, cacheLookupId, mediaMeta);
+        }
+
+        await sendRecoveredMedia(mediaMeta);
         return 'View-Once media unwrapped.';
       } catch (err) {
+        const fallbackThumb = extractQuotedThumbnail();
+        if (fallbackThumb) {
+          await sendRecoveredMedia({
+            type: 'image',
+            buffer: fallbackThumb,
+            mimetype: 'image/jpeg',
+            caption:
+              '⚠️ View-Once preview recovered (full media CDN expired or key withheld by WhatsApp).',
+          });
+          return 'View-Once preview recovered.';
+        }
         const msg = `View-Once download failed: ${(err as Error).message}`;
         await ctx.reply(msg);
         return msg;

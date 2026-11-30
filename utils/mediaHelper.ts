@@ -257,9 +257,14 @@ export interface UnavailableViewOnceEntry {
   cleanKey: WAMessageKey;
   altKeys: WAMessageKey[];
   recordedAt: number;
+  unavailableType?: string;
+  timestampSec?: number;
+  pdoStatus?: 'pending' | 'received' | 'rejected';
+  pdoRejectionReason?: string;
 }
 
 const unavailableViewOnceKeys = new Map<string, UnavailableViewOnceEntry>();
+const pdoStanzaToMsgIds = new Map<string, string[]>();
 const socketPlaceholderCaches = new WeakMap<WASocket, CacheStore>();
 
 export function registerSocketPlaceholderCache(sock: WASocket, cache: CacheStore): void {
@@ -276,6 +281,20 @@ export async function clearSocketPlaceholderCacheEntry(sock: WASocket, msgId: st
   }
 }
 
+export async function seedSocketPlaceholderCacheEntry(
+  sock: WASocket,
+  msgId: string,
+  msgData: Record<string, unknown>
+): Promise<void> {
+  const cache = socketPlaceholderCaches.get(sock);
+  if (!cache || !msgId) return;
+  try {
+    await cache.set(msgId, msgData);
+  } catch {
+    // Ignore cache seed errors
+  }
+}
+
 export function sanitizeMessageKeyForPdo(key: WAMessage['key'] | null | undefined): WAMessageKey | undefined {
   if (!key?.id || !key?.remoteJid) return undefined;
   return {
@@ -286,14 +305,36 @@ export function sanitizeMessageKeyForPdo(key: WAMessage['key'] | null | undefine
   };
 }
 
-export function recordUnavailableViewOnceKey(key: WAMessage['key'] | null | undefined): void {
+export function recordUnavailableViewOnceKey(
+  key: WAMessage['key'] | null | undefined,
+  meta?: { unavailableType?: string; timestampSec?: number }
+): void {
   const id = key?.id;
   const cleanKey = sanitizeMessageKeyForPdo(key);
   if (!id || !cleanKey) return;
 
   const altKeys: WAMessageKey[] = [];
+  const seenSig = new Set<string>([
+    `${cleanKey.remoteJid}|${Boolean(cleanKey.fromMe)}|${cleanKey.participant || ''}`,
+  ]);
+  const pushAlt = (candidate: WAMessageKey) => {
+    if (!candidate.remoteJid || !candidate.id) return;
+    const sig = `${candidate.remoteJid}|${Boolean(candidate.fromMe)}|${candidate.participant || ''}`;
+    if (seenSig.has(sig)) return;
+    seenSig.add(sig);
+    altKeys.push(candidate);
+  };
+
+  if (key?.participantAlt && key.participantAlt !== key.participant) {
+    pushAlt({
+      remoteJid: cleanKey.remoteJid,
+      fromMe: Boolean(key.fromMe),
+      id,
+      participant: key.participantAlt,
+    });
+  }
   if (key?.remoteJidAlt && key.remoteJidAlt !== key.remoteJid) {
-    altKeys.push({
+    pushAlt({
       remoteJid: key.remoteJidAlt,
       fromMe: Boolean(key.fromMe),
       id,
@@ -303,21 +344,34 @@ export function recordUnavailableViewOnceKey(key: WAMessage['key'] | null | unde
           ? { participant: key.participant }
           : {}),
     });
-  } else if (key?.participantAlt && key.participantAlt !== key.participant) {
-    altKeys.push({
-      remoteJid: cleanKey.remoteJid,
-      fromMe: Boolean(key.fromMe),
-      id,
-      participant: key.participantAlt,
-    });
   }
 
+  const existing = unavailableViewOnceKeys.get(id);
+  if (existing) {
+    for (const oldAlt of existing.altKeys) {
+      pushAlt(oldAlt);
+    }
+  }
+
+  const nextUnavailableType =
+    meta?.unavailableType && meta.unavailableType !== 'unknown'
+      ? meta.unavailableType
+      : existing?.unavailableType;
+  const nextTimestampSec =
+    meta?.timestampSec && meta.timestampSec > 0
+      ? meta.timestampSec
+      : existing?.timestampSec;
+
   unavailableViewOnceKeys.set(id, {
-    cleanKey,
+    cleanKey: existing?.cleanKey || cleanKey,
     altKeys,
-    recordedAt: Date.now(),
+    recordedAt: existing?.recordedAt || Date.now(),
+    unavailableType: nextUnavailableType,
+    timestampSec: nextTimestampSec,
+    pdoStatus: existing?.pdoStatus,
+    pdoRejectionReason: existing?.pdoRejectionReason,
   });
-  if (unavailableViewOnceKeys.size > 250) {
+  if (unavailableViewOnceKeys.size > 300) {
     const oldest = unavailableViewOnceKeys.keys().next().value;
     if (oldest) unavailableViewOnceKeys.delete(oldest);
   }
@@ -331,6 +385,70 @@ export function getUnavailableViewOnceKey(msgId: string): WAMessage['key'] | und
 export function getUnavailableViewOnceRecord(msgId: string): UnavailableViewOnceEntry | undefined {
   if (!msgId) return undefined;
   return unavailableViewOnceKeys.get(msgId);
+}
+
+export function markViewOncePdoOutcome(
+  msgId: string,
+  status: 'pending' | 'received' | 'rejected',
+  reason?: string
+): void {
+  if (!msgId) return;
+  const existing = unavailableViewOnceKeys.get(msgId);
+  if (!existing) return;
+  existing.pdoStatus = status;
+  if (reason) existing.pdoRejectionReason = reason;
+}
+
+export function extractPeerDataResponseMessages(
+  protocolMsg: proto.Message.IProtocolMessage | null | undefined
+): { decodedMessages: WAMessage[]; rejectedMsgIds: string[] } {
+  const decodedMessages: WAMessage[] = [];
+  const rejectedMsgIds: string[] = [];
+  const response = protocolMsg?.peerDataOperationRequestResponseMessage;
+  if (!response) return { decodedMessages, rejectedMsgIds };
+
+  const stanzaId = response.stanzaId || '';
+  const trackedIds = stanzaId ? pdoStanzaToMsgIds.get(stanzaId) || [] : [];
+  const results = response.peerDataOperationResult || [];
+  let decodedCount = 0;
+
+  for (const result of results) {
+    const rawBytes = result?.placeholderMessageResendResponse?.webMessageInfoBytes;
+    if (rawBytes && rawBytes.length > 0) {
+      try {
+        const decoded = proto.WebMessageInfo.decode(rawBytes);
+        const msgId = decoded.key?.id;
+        if (msgId) {
+          markViewOncePdoOutcome(msgId, 'received');
+        }
+        if (decoded.key) {
+          decodedMessages.push(decoded as WAMessage);
+        }
+        decodedCount += 1;
+      } catch {
+        // Ignore malformed WebMessageInfo bytes
+      }
+    }
+  }
+
+  if (decodedCount === 0 && trackedIds.length > 0) {
+    const fetchResult = results.find((r) => r?.mediaUploadResult || r?.linkPreviewResponse)?.mediaUploadResult;
+    const reason = fetchResult ? `result:${String(fetchResult)}` : 'empty_pdo_response';
+    for (const trackedId of trackedIds) {
+      const existing = unavailableViewOnceKeys.get(trackedId);
+      if (existing && existing.pdoStatus !== 'received') {
+        existing.pdoStatus = 'rejected';
+        existing.pdoRejectionReason = reason;
+      }
+      rejectedMsgIds.push(trackedId);
+    }
+  }
+
+  if (stanzaId) {
+    pdoStanzaToMsgIds.delete(stanzaId);
+  }
+
+  return { decodedMessages, rejectedMsgIds };
 }
 
 export async function sendImmediateViewOncePdo(
@@ -349,21 +467,51 @@ export async function sendImmediateViewOncePdo(
   }
   if (unique.length === 0) return false;
 
+  const primaryId = unique[0].id!;
+  const existingRecord = unavailableViewOnceKeys.get(primaryId);
+  if (existingRecord) {
+    existingRecord.pdoStatus = 'pending';
+  }
+
+  await seedSocketPlaceholderCacheEntry(sock, primaryId, {
+    key: {
+      ...unique[0],
+      ...(existingRecord?.altKeys?.[0]?.participant
+        ? { participantAlt: existingRecord.altKeys[0].participant }
+        : {}),
+    },
+    ...(existingRecord?.timestampSec ? { messageTimestamp: existingRecord.timestampSec } : {}),
+  });
+
   if (typeof sock.sendPeerDataOperationMessage === 'function') {
-    try {
-      await sock.sendPeerDataOperationMessage({
-        placeholderMessageResendRequest: unique.map((messageKey) => ({ messageKey })),
-        peerDataOperationRequestType:
-          proto.Message.PeerDataOperationRequestType.PLACEHOLDER_MESSAGE_RESEND,
-      });
-      return true;
-    } catch {
-      // Fall back to standard Baileys requestPlaceholderResend
+    let anySent = false;
+    // Send individual single-key PDO requests (primary first, then first alt JID format)
+    // so a mismatched PN/LID entry doesn't invalidate the batch on the primary phone.
+    for (const candidateKey of unique.slice(0, 2)) {
+      try {
+        const stanzaId = await sock.sendPeerDataOperationMessage({
+          placeholderMessageResendRequest: [{ messageKey: candidateKey }],
+          peerDataOperationRequestType:
+            proto.Message.PeerDataOperationRequestType.PLACEHOLDER_MESSAGE_RESEND,
+        });
+        if (typeof stanzaId === 'string' && stanzaId) {
+          const ids = Array.from(new Set(unique.map((k) => k.id!).filter(Boolean)));
+          pdoStanzaToMsgIds.set(stanzaId, ids);
+          if (pdoStanzaToMsgIds.size > 300) {
+            const oldest = pdoStanzaToMsgIds.keys().next().value;
+            if (oldest) pdoStanzaToMsgIds.delete(oldest);
+          }
+        }
+        anySent = true;
+      } catch {
+        // Try next candidate or fallback below
+      }
     }
+    if (anySent) return true;
   }
 
   if (typeof sock.requestPlaceholderResend === 'function') {
-    await sock.requestPlaceholderResend(unique[0]).catch(() => {});
+    void sock.requestPlaceholderResend(unique[0]).catch(() => {});
     return true;
   }
 
@@ -447,6 +595,26 @@ function readViewOnceFromDisk(msgId: string): CachedViewOnceEntry | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function cacheRecoveredViewOnceBuffer(
+  chatId: string,
+  msgId: string,
+  entry: CachedViewOnceEntry
+): void {
+  if (!msgId || !entry.buffer || entry.buffer.length === 0) return;
+  if (entry.buffer.length > MAX_VIEW_ONCE_CACHE_BYTES) return;
+  const bareChat = chatId ? normalizeBareJid(chatId) : '';
+  if (bareChat) {
+    viewOnceMediaCache.set(`${bareChat}:${msgId}`, entry);
+  }
+  viewOnceMediaCache.set(`id:${msgId}`, entry);
+  while (viewOnceMediaCache.size > MAX_VIEW_ONCE_CACHE_ITEMS * 2) {
+    const oldest = viewOnceMediaCache.keys().next().value;
+    if (!oldest) break;
+    viewOnceMediaCache.delete(oldest);
+  }
+  void persistViewOnceToDisk(msgId, entry);
 }
 
 export function getCachedViewOnceMedia(
@@ -543,26 +711,30 @@ export function getCachedViewOnceMeta(msgId: string): WAMessage | undefined {
 
 export async function precacheViewOnceMedia(
   sock: WASocket,
-  msg: WAMessage
+  msg: WAMessage,
+  options?: { forceCache?: boolean }
 ): Promise<void> {
   const chatId = msg.key?.remoteJid;
   const msgId = msg.key?.id;
   if (!chatId || !msgId || !msg.message) return;
-  const isKnownViewOnce = isViewOnceMediaMessage(msg.message) || unavailableViewOnceKeys.has(msgId);
+  const isKnownViewOnce =
+    Boolean(options?.forceCache) ||
+    isViewOnceMediaMessage(msg.message) ||
+    unavailableViewOnceKeys.has(msgId);
   if (!isKnownViewOnce) return;
 
-  const bareChat = normalizeBareJid(chatId);
   const idKey = `id:${msgId}`;
   if (viewOnceMediaCache.has(idKey) || viewOnceInflight.has(msgId)) return;
 
   const inner =
     unwrapViewOnce(msg.message) ||
-    (unavailableViewOnceKeys.has(msgId) ? unwrapMessage(msg.message) || msg.message : null);
+    (isKnownViewOnce ? unwrapMessage(msg.message) || msg.message : null);
   if (!inner || !hasValidMediaPayload(inner)) return;
 
   const mediaType = detectMediaType(inner);
   if (mediaType !== 'image' && mediaType !== 'video' && mediaType !== 'audio') return;
 
+  markViewOncePdoOutcome(msgId, 'received');
   // Immediately persist raw mediaKey/directPath metadata so restarts never lose it
   void persistViewOnceMetaToDisk(msg, inner);
 
@@ -613,16 +785,7 @@ export async function precacheViewOnceMedia(
           undefined,
       };
 
-      viewOnceMediaCache.set(`${bareChat}:${msgId}`, entry);
-      viewOnceMediaCache.set(idKey, entry);
-
-      while (viewOnceMediaCache.size > MAX_VIEW_ONCE_CACHE_ITEMS * 2) {
-        const oldest = viewOnceMediaCache.keys().next().value;
-        if (!oldest) break;
-        viewOnceMediaCache.delete(oldest);
-      }
-
-      void persistViewOnceToDisk(msgId, entry);
+      cacheRecoveredViewOnceBuffer(chatId, msgId, entry);
     } catch (err) {
       logger.warn('viewOnce', `Precache error for ${msgId}: ${(err as Error).message}`);
     } finally {

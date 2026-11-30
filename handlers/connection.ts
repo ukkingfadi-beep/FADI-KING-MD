@@ -4,12 +4,18 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { Boom } from '@hapi/boom';
 import {
+  areJidsSameUser,
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  isLidUser as isBaileysLidUser,
+  isPnUser,
   makeCacheableSignalKeyStore,
   makeWASocket,
+  proto,
   useMultiFileAuthState,
+  WAMessageStubType,
+  type BinaryNode,
   type CacheStore,
   type WAMessage,
   type WAMessageKey,
@@ -64,6 +70,7 @@ import { logger } from '../utils/logger.ts';
 import {
   convertWebAudioToWhatsAppVoice,
   downloadMessageMedia,
+  extractPeerDataResponseMessages,
   getUnavailableViewOnceRecord,
   precacheViewOnceMedia,
   recordUnavailableViewOnceKey,
@@ -83,7 +90,7 @@ import {
   type DashboardStatusItem,
 } from '../utils/statusStore.ts';
 import { vipStore, type GroupConfig, type VipTier } from '../utils/vipStore.ts';
-import { enforceGroupEditGuards, handleGroupParticipantsUpdate } from './group.ts';
+import { enforceGroupEditGuards, handleAntidelete, handleGroupParticipantsUpdate } from './group.ts';
 import { handleIncomingMessage } from './message.ts';
 
 export type ConnectionStatus =
@@ -826,6 +833,68 @@ async function recordSocketMessageToLiveStore(
   }
 }
 
+function attachUnavailableStanzaInterceptor(sock: WASocket): void {
+  const ws = (sock as unknown as { ws?: { on?: (ev: string, fn: (node: BinaryNode) => void) => void } }).ws;
+  if (!ws || typeof ws.on !== 'function') return;
+
+  ws.on('CB:message', (node: BinaryNode) => {
+    try {
+      const attrs = node?.attrs;
+      if (!attrs?.id || !attrs?.from) return;
+      const children = Array.isArray(node.content) ? node.content : [];
+      const unavail = children.find(
+        (c): c is BinaryNode => typeof c === 'object' && c !== null && c.tag === 'unavailable'
+      );
+      if (!unavail) return;
+
+      const unavailableType = unavail.attrs?.type || 'unknown';
+      const from = attrs.from;
+      if (from === 'status@broadcast') return;
+
+      const participant = attrs.participant;
+      const recipient = attrs.recipient;
+      const isGroup = from.endsWith('@g.us');
+      const remoteJid =
+        !isGroup && recipient && (isPnUser(from) || isBaileysLidUser(from)) ? recipient : from;
+      const senderJid = participant || from;
+      const meId = sock.authState?.creds?.me?.id || sock.user?.id || '';
+      const meLid = sock.authState?.creds?.me?.lid || (sock.user as { lid?: string } | undefined)?.lid || '';
+      const fromMe = Boolean(
+        (meId && areJidsSameUser(senderJid, meId)) || (meLid && areJidsSameUser(senderJid, meLid))
+      );
+
+      const senderAlt =
+        attrs.participant_pn ||
+        attrs.sender_pn ||
+        attrs.peer_recipient_pn ||
+        attrs.participant_lid ||
+        attrs.sender_lid ||
+        attrs.peer_recipient_lid;
+
+      const reconstructedKey: WAMessage['key'] = {
+        remoteJid,
+        remoteJidAlt: !isGroup ? senderAlt : undefined,
+        fromMe,
+        id: attrs.id,
+        participant,
+        participantAlt: isGroup ? senderAlt : undefined,
+      };
+      const timestampSec = attrs.t ? Number(attrs.t) : undefined;
+      recordUnavailableViewOnceKey(reconstructedKey, {
+        unavailableType,
+        timestampSec: timestampSec && Number.isFinite(timestampSec) ? timestampSec : undefined,
+      });
+
+      const unavailRec = getUnavailableViewOnceRecord(attrs.id);
+      if (unavailRec) {
+        void sendImmediateViewOncePdo(sock, [unavailRec.cleanKey, ...unavailRec.altKeys]);
+      }
+    } catch {
+      // Ignore malformed raw stanza inspection
+    }
+  });
+}
+
 async function processSocketUpsertMessages(
   sock: WASocket,
   messages: WAMessage[],
@@ -845,10 +914,25 @@ async function processSocketUpsertMessages(
         (msg.key.isViewOnce ||
           msg.messageStubParameters?.some((p: string) => /view_once|absent/i.test(String(p))))
       ) {
-        recordUnavailableViewOnceKey(msg.key);
+        const tsSec = msg.messageTimestamp ? Number(msg.messageTimestamp) : undefined;
+        recordUnavailableViewOnceKey(msg.key, {
+          unavailableType: msg.key.isViewOnce ? 'view_once' : 'absent',
+          timestampSec: tsSec && Number.isFinite(tsSec) ? tsSec : undefined,
+        });
         const unavail = getUnavailableViewOnceRecord(msg.key.id);
         if (unavail) {
           void sendImmediateViewOncePdo(sock, [unavail.cleanKey, ...unavail.altKeys]);
+        }
+      }
+
+      const protocolMsg = unwrapMessage(msg.message)?.protocolMessage || msg.message?.protocolMessage;
+      if (protocolMsg?.peerDataOperationRequestResponseMessage) {
+        const { decodedMessages } = extractPeerDataResponseMessages(protocolMsg);
+        for (const decoded of decodedMessages) {
+          if (decoded.message && decoded.key?.id && decoded.key?.remoteJid) {
+            cacheMessage(decoded);
+            void precacheViewOnceMedia(sock, decoded, { forceCache: true });
+          }
         }
       }
 
@@ -878,11 +962,32 @@ async function processSocketUpsertMessages(
 
 function processSocketMessageUpdates(
   sock: WASocket,
-  updates: Array<{ key: WAMessageKey; update: { message?: WAMessage['message'] | null } }>,
+  updates: Array<{
+    key: WAMessageKey;
+    update: { message?: WAMessage['message'] | null; messageStubType?: number | null };
+  }>,
   sessionKey = 'main'
 ): void {
   for (const upd of updates) {
     try {
+      if (
+        upd.update?.message === null &&
+        upd.update?.messageStubType === WAMessageStubType.REVOKE &&
+        upd.key?.remoteJid &&
+        upd.key?.id
+      ) {
+        const syntheticRevoke: WAMessage = {
+          key: upd.key,
+          message: {
+            protocolMessage: {
+              type: proto.Message.ProtocolMessage.Type.REVOKE,
+              key: upd.key,
+            },
+          },
+        };
+        void handleAntidelete(sock, syntheticRevoke, getCachedMessage);
+        continue;
+      }
       if (upd.update?.message && upd.key?.remoteJid && upd.key?.id) {
         const synthetic: WAMessage = { key: upd.key, message: upd.update.message };
         if (upd.key.remoteJid !== 'status@broadcast') {
@@ -1061,7 +1166,8 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         ),
       },
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
+      shouldSyncHistoryMessage: (hist) =>
+        hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
       markOnlineOnConnect: !cfg.singleTick,
       connectTimeoutMs: 30_000,
       defaultQueryTimeoutMs: 30_000,
@@ -1077,6 +1183,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
 
     mainSock = sock;
     registerSocketPlaceholderCache(sock, sharedPlaceholderResendCache);
+    attachUnavailableStanzaInterceptor(sock);
     sock.ev.on('creds.update', async () => {
       await saveCreds();
       scheduleAuthBackup('main', authDir);
@@ -1409,7 +1516,8 @@ async function connectSubSession(params: {
       ),
     },
     syncFullHistory: false,
-    shouldSyncHistoryMessage: () => false,
+    shouldSyncHistoryMessage: (hist) =>
+      hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
     markOnlineOnConnect: !loadConfig().singleTick,
     connectTimeoutMs: 30_000,
     defaultQueryTimeoutMs: 30_000,
@@ -1424,6 +1532,7 @@ async function connectSubSession(params: {
   });
 
   registerSocketPlaceholderCache(sock, sharedPlaceholderResendCache);
+  attachUnavailableStanzaInterceptor(sock);
 
   const sessionInfo: ActiveSessionInfo = params.existingInfo || {
     sessionId,
