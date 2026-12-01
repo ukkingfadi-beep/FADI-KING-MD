@@ -423,6 +423,21 @@ export async function resolveMenuImageBuffer(configuredUrl: string): Promise<Buf
   return null;
 }
 
+export function clearMenuNewsletterCache(): void {
+  newsletterMetaCache.clear();
+}
+
+export function extractChannelIdentity(raw: string): string {
+  const first = String(raw || '')
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .find(Boolean) || '';
+  if (!first) return '';
+  if (first.includes('@newsletter')) return first.toLowerCase();
+  const match = first.match(/whatsapp\.com\/channel\/(?:invite\/)?([A-Za-z0-9_-]+)/i);
+  return match ? match[1] : first;
+}
+
 export async function resolveNewsletterContext(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   sock: any,
@@ -438,23 +453,31 @@ export async function resolveNewsletterContext(
 } | null> {
   const configuredJid = String(cfg.menuChannelJid || '').trim();
   const configuredName = String(cfg.menuChannelName || cfg.botName || 'FADI KING MD OFFICIAL').trim();
-
-  if (configuredJid && configuredJid.includes('@newsletter')) {
-    return {
-      isForwarded: true,
-      forwardingScore: 999,
-      forwardedNewsletterMessageInfo: {
-        newsletterJid: configuredJid,
-        newsletterName: configuredName,
-        serverMessageId: 1,
-      },
-    };
-  }
+  const resolvedFor = String(cfg.menuChannelResolvedFor || '').trim();
 
   const rawUrl = String(cfg.menuChannelUrl || cfg.autoJoinChannelInvite || '').trim();
-  if (!rawUrl) return null;
-
   const firstEntry = rawUrl.split(/[\n,]+/).map((s) => s.trim()).find(Boolean) || '';
+  const targetIdentity = extractChannelIdentity(firstEntry);
+
+  // Only trust saved menuChannelJid directly if there is no conflicting channel URL
+  if (configuredJid && configuredJid.includes('@newsletter')) {
+    const matchesTargetUrl =
+      !targetIdentity ||
+      resolvedFor === targetIdentity ||
+      targetIdentity === configuredJid.toLowerCase();
+    if (matchesTargetUrl) {
+      return {
+        isForwarded: true,
+        forwardingScore: 999,
+        forwardedNewsletterMessageInfo: {
+          newsletterJid: configuredJid,
+          newsletterName: configuredName,
+          serverMessageId: 1,
+        },
+      };
+    }
+  }
+
   if (!firstEntry) return null;
 
   if (firstEntry.includes('@newsletter')) {
@@ -475,6 +498,12 @@ export async function resolveNewsletterContext(
 
   const cached = newsletterMetaCache.get(code);
   if (cached && Date.now() - cached.fetchedAt < 6 * 3600 * 1000) {
+    if (cfg.menuChannelJid !== cached.newsletterJid || resolvedFor !== code) {
+      saveConfig({
+        menuChannelJid: cached.newsletterJid,
+        menuChannelResolvedFor: code,
+      });
+    }
     return {
       isForwarded: true,
       forwardingScore: 999,
@@ -499,9 +528,10 @@ export async function resolveNewsletterContext(
           newsletterName: name,
           fetchedAt: Date.now(),
         });
-        if (!cfg.menuChannelJid) {
-          saveConfig({ menuChannelJid: jid });
-        }
+        saveConfig({
+          menuChannelJid: jid,
+          menuChannelResolvedFor: code,
+        });
         return {
           isForwarded: true,
           forwardingScore: 999,

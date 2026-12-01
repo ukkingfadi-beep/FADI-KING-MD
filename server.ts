@@ -684,18 +684,53 @@ async function startServer(): Promise<void> {
       goodbyeMessage: typeof body.goodbyeMessage === 'string' ? body.goodbyeMessage : undefined,
     });
 
-    const explicitJidTyped =
-      typeof body.menuChannelJid === 'string' && body.menuChannelJid.trim().includes('@newsletter');
-    const urlChanged = updated.menuChannelUrl !== prevCfg.menuChannelUrl;
-    const targetChannelSource = updated.menuChannelUrl || updated.autoJoinChannelInvite;
-    if (targetChannelSource && (!updated.menuChannelJid || (urlChanged && !explicitJidTyped))) {
-      const resolved = await resolveNewsletterMetadataFromActiveSockets(targetChannelSource);
+    const { clearMenuNewsletterCache, extractChannelIdentity } = await import('./commands/general.ts');
+    const prevTargetChannel = prevCfg.menuChannelUrl || prevCfg.autoJoinChannelInvite || '';
+    const nextTargetChannel = updated.menuChannelUrl || updated.autoJoinChannelInvite || '';
+    const prevIdentity = extractChannelIdentity(prevTargetChannel);
+    const nextIdentity = extractChannelIdentity(nextTargetChannel);
+    const targetChannelChanged = prevIdentity !== nextIdentity;
+    const urlFieldCleared =
+      typeof body.menuChannelUrl === 'string' &&
+      !body.menuChannelUrl.trim() &&
+      Boolean(prevCfg.menuChannelUrl.trim());
+    const jidChanged = updated.menuChannelJid !== prevCfg.menuChannelJid;
+    const explicitNewJid = jidChanged && updated.menuChannelJid.includes('@newsletter');
+
+    if (
+      targetChannelChanged ||
+      urlFieldCleared ||
+      jidChanged ||
+      updated.menuChannelName !== prevCfg.menuChannelName
+    ) {
+      clearMenuNewsletterCache();
+    }
+
+    if ((targetChannelChanged || urlFieldCleared) && !explicitNewJid) {
+      updated = saveConfig({
+        menuChannelJid: '',
+        menuChannelResolvedFor: '',
+      });
+    } else if (explicitNewJid) {
+      updated = saveConfig({
+        menuChannelResolvedFor: nextIdentity || updated.menuChannelJid,
+      });
+    }
+
+    if (
+      nextTargetChannel &&
+      (!updated.menuChannelJid ||
+        updated.menuChannelResolvedFor !== nextIdentity ||
+        (targetChannelChanged && !explicitNewJid))
+    ) {
+      const resolved = await resolveNewsletterMetadataFromActiveSockets(nextTargetChannel);
       if (resolved?.jid) {
         const useResolvedName =
           resolved.name &&
           (!body.menuChannelName || updated.menuChannelName === 'FADI KING MD OFFICIAL');
         updated = saveConfig({
           menuChannelJid: resolved.jid,
+          menuChannelResolvedFor: nextIdentity || resolved.jid,
           menuChannelName: useResolvedName ? resolved.name : updated.menuChannelName,
         });
       }

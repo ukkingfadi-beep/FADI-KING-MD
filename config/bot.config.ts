@@ -59,10 +59,12 @@ export interface BotConfig {
   menuChannelJid: string;
   menuChannelName: string;
   menuChannelUrl: string;
+  menuChannelResolvedFor?: string;
   botPortalUrl: string;
   welcomeMessage: string;
   goodbyeMessage: string;
   stealthSpeedCalibrated?: number;
+  channelMigrationV2?: number;
   sessionDir: string;
   databaseDir: string;
 }
@@ -108,7 +110,8 @@ const defaultConfig: BotConfig = {
   humanDelayMaxMs: Math.max(0, Number(process.env.HUMAN_DELAY_MAX_MS || 2100)),
   autoJoinGroupInvite:
     process.env.AUTO_JOIN_GROUP_INVITE || 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
-  autoJoinChannelInvite: process.env.AUTO_JOIN_CHANNEL_INVITE || '',
+  autoJoinChannelInvite:
+    process.env.AUTO_JOIN_CHANNEL_INVITE || 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27',
   sendConnectSelfMessage: process.env.SEND_CONNECT_SELF_MESSAGE !== 'false',
   anticallGlobal: process.env.ANTICALL_GLOBAL === 'true',
   antiScamGlobal: process.env.ANTI_SCAM_GLOBAL === 'true',
@@ -125,13 +128,16 @@ const defaultConfig: BotConfig = {
     process.env.MENU_IMAGE_URL || '/assets/aistudio/IMG-20261114-WA0040_492a0008_492a0008.jpg',
   menuChannelJid: process.env.MENU_CHANNEL_JID || '',
   menuChannelName: process.env.MENU_CHANNEL_NAME || 'FADI KING MD OFFICIAL',
-  menuChannelUrl: process.env.MENU_CHANNEL_URL || '',
+  menuChannelUrl:
+    process.env.MENU_CHANNEL_URL || 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27',
+  menuChannelResolvedFor: '',
   botPortalUrl:
     process.env.PUBLIC_PORTAL_URL?.trim() ||
     'https://fadi-king-md-production.up.railway.app',
   welcomeMessage: process.env.DEFAULT_WELCOME_MESSAGE || '',
   goodbyeMessage: process.env.DEFAULT_GOODBYE_MESSAGE || '',
   stealthSpeedCalibrated: 1,
+  channelMigrationV2: 1,
   sessionDir,
   databaseDir,
 };
@@ -190,10 +196,12 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     menuChannelJid: cfg.menuChannelJid,
     menuChannelName: cfg.menuChannelName,
     menuChannelUrl: cfg.menuChannelUrl,
+    menuChannelResolvedFor: cfg.menuChannelResolvedFor ?? '',
     botPortalUrl: cfg.botPortalUrl,
     welcomeMessage: cfg.welcomeMessage,
     goodbyeMessage: cfg.goodbyeMessage,
     stealthSpeedCalibrated: cfg.stealthSpeedCalibrated ?? 1,
+    channelMigrationV2: cfg.channelMigrationV2 ?? 1,
   };
 }
 
@@ -223,7 +231,11 @@ export function loadConfig(): BotConfig {
         menuChannelJid: String(fromDb.menuChannelJid ?? '').trim(),
         menuChannelName:
           String(fromDb.menuChannelName || '').trim() || defaultConfig.menuChannelName,
-        menuChannelUrl: String(fromDb.menuChannelUrl ?? '').trim(),
+        menuChannelUrl:
+          typeof fromDb.menuChannelUrl === 'string'
+            ? fromDb.menuChannelUrl.trim()
+            : defaultConfig.menuChannelUrl,
+        menuChannelResolvedFor: String(fromDb.menuChannelResolvedFor ?? '').trim(),
         botPortalUrl: (() => {
           const savedPortal = String(fromDb.botPortalUrl || '').trim().replace(/\/+$/, '');
           const supersededPortals = new Set([
@@ -237,10 +249,12 @@ export function loadConfig(): BotConfig {
         welcomeMessage: String(fromDb.welcomeMessage ?? '').trim(),
         goodbyeMessage: String(fromDb.goodbyeMessage ?? '').trim(),
         stealthSpeedCalibrated: Number(fromDb.stealthSpeedCalibrated || 0),
+        channelMigrationV2: Number(fromDb.channelMigrationV2 || 0),
         sessionDir: defaultConfig.sessionDir,
         databaseDir: defaultConfig.databaseDir,
       };
       delete (cachedConfig as unknown as Record<string, unknown>).singleTick;
+      let needsPersist = false;
       if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 1) {
         cachedConfig.humanDelayEnabled = true;
         cachedConfig.humanDelayMinMs = Math.max(900, Number(cachedConfig.humanDelayMinMs) || 900);
@@ -263,6 +277,29 @@ export function loadConfig(): BotConfig {
           Number(cachedConfig.groupCmdCooldownSeconds) || 2
         );
         cachedConfig.stealthSpeedCalibrated = 1;
+        needsPersist = true;
+      }
+      if (!cachedConfig.channelMigrationV2 || cachedConfig.channelMigrationV2 < 1) {
+        const legacyChannelCode = '0029VbF2wIg2f3EBW40DQU1K';
+        const nextChannelUrl = 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27';
+        if (
+          !cachedConfig.menuChannelUrl ||
+          cachedConfig.menuChannelUrl.includes(legacyChannelCode)
+        ) {
+          cachedConfig.menuChannelUrl = nextChannelUrl;
+          cachedConfig.menuChannelJid = '';
+          cachedConfig.menuChannelResolvedFor = '';
+        }
+        if (
+          !cachedConfig.autoJoinChannelInvite ||
+          cachedConfig.autoJoinChannelInvite.includes(legacyChannelCode)
+        ) {
+          cachedConfig.autoJoinChannelInvite = nextChannelUrl;
+        }
+        cachedConfig.channelMigrationV2 = 1;
+        needsPersist = true;
+      }
+      if (needsPersist) {
         dbSetSync('settings', toPersistableConfig(cachedConfig));
       }
       return cachedConfig;
@@ -498,6 +535,10 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.menuChannelUrl === 'string'
         ? cleanPartial.menuChannelUrl.trim()
         : String(current.menuChannelUrl ?? ''),
+    menuChannelResolvedFor:
+      typeof cleanPartial.menuChannelResolvedFor === 'string'
+        ? cleanPartial.menuChannelResolvedFor.trim()
+        : String(current.menuChannelResolvedFor ?? ''),
     botPortalUrl:
       typeof cleanPartial.botPortalUrl === 'string'
         ? cleanPartial.botPortalUrl.trim() || defaultConfig.botPortalUrl
@@ -511,6 +552,7 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
         ? cleanPartial.goodbyeMessage.trim()
         : String(current.goodbyeMessage ?? ''),
     stealthSpeedCalibrated: 1,
+    channelMigrationV2: 1,
     sessionDir: defaultConfig.sessionDir,
     databaseDir: defaultConfig.databaseDir,
   };

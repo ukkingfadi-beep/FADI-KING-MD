@@ -418,7 +418,9 @@ export function LiveScreenAdmin({
         setMenuFeedback(
           data.config?.menuChannelJid
             ? `.menu DP & Channel saved (View Channel JID: ${data.config.menuChannelJid}).`
-            : '.menu DP photo & Channel URL saved to persistent database.'
+            : data.config?.menuChannelUrl
+              ? '.menu Channel URL saved. View Channel JID will bind automatically once a WhatsApp session is connected.'
+              : '.menu DP photo & Channel settings saved to persistent database.'
         );
         await onRefresh();
       } else {
@@ -510,8 +512,12 @@ export function LiveScreenAdmin({
                   type="text"
                   value={menuChannelUrl}
                   onChange={(e) => {
+                    const nextUrl = e.target.value;
                     setMenuDirty(true);
-                    setMenuChannelUrl(e.target.value);
+                    setMenuChannelUrl(nextUrl);
+                    if (nextUrl.trim() !== (config?.menuChannelUrl ?? '').trim()) {
+                      setMenuChannelJid('');
+                    }
                   }}
                   placeholder="https://whatsapp.com/channel/..."
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0714] border border-white/[0.1] text-xs font-mono text-white placeholder:text-[#5F5882] focus:outline-none focus:border-[#8B5CF6]"

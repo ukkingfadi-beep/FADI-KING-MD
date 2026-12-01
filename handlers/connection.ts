@@ -19,7 +19,7 @@ import {
   type WAMessageKey,
   type WASocket,
 } from '@whiskeysockets/baileys';
-import { isValidPhone, loadConfig, normalizePhone } from '../config/bot.config.ts';
+import { isValidPhone, loadConfig, normalizePhone, saveConfig } from '../config/bot.config.ts';
 import { anticallStore } from '../utils/anticallStore.ts';
 import {
   clearSessionChatData,
@@ -466,9 +466,34 @@ export async function runAutoJoinForSocket(params: {
     actionCount += 1;
     try {
       let newsletterJid = target.type === 'jid' ? target.value : '';
+      let newsletterName = '';
       if (target.type === 'invite' && typeof sock.newsletterMetadata === 'function') {
-        const meta = await sock.newsletterMetadata('invite', target.value);
-        newsletterJid = meta?.id || '';
+        const meta = (await sock.newsletterMetadata('invite', target.value)) as {
+          id?: string;
+          jid?: string;
+          name?: string;
+          thread_metadata?: { name?: { text?: string } };
+        } | null;
+        newsletterJid = String(meta?.id || meta?.jid || '').trim();
+        newsletterName = String(meta?.thread_metadata?.name?.text || meta?.name || '').trim();
+      }
+      const latestCfg = loadConfig();
+      const menuSource = String(latestCfg.menuChannelUrl || latestCfg.autoJoinChannelInvite || '').trim();
+      if (
+        newsletterJid &&
+        menuSource &&
+        menuSource.includes(target.value) &&
+        (latestCfg.menuChannelJid !== newsletterJid ||
+          latestCfg.menuChannelResolvedFor !== target.value)
+      ) {
+        saveConfig({
+          menuChannelJid: newsletterJid,
+          menuChannelResolvedFor: target.value,
+          ...(newsletterName &&
+          (!latestCfg.menuChannelName || latestCfg.menuChannelName === 'FADI KING MD OFFICIAL')
+            ? { menuChannelName: newsletterName }
+            : {}),
+        });
       }
       if (newsletterJid && typeof sock.newsletterFollow === 'function') {
         await sock.newsletterFollow(newsletterJid);
@@ -597,6 +622,28 @@ function handleSessionOpenActions(params: {
       sessionKey,
       forceCheck: effectiveFreshPair,
     });
+    const currentCfg = loadConfig();
+    const channelSource = String(currentCfg.menuChannelUrl || currentCfg.autoJoinChannelInvite || '').trim();
+    if (channelSource) {
+      const codeMatch = channelSource.match(/whatsapp\.com\/channel\/(?:invite\/)?([A-Za-z0-9_-]+)/i);
+      const code = codeMatch ? codeMatch[1] : '';
+      if (!currentCfg.menuChannelJid || (code && currentCfg.menuChannelResolvedFor !== code)) {
+        void resolveNewsletterMetadataFromActiveSockets(channelSource)
+          .then((resolved) => {
+            if (!resolved?.jid) return;
+            const latest = loadConfig();
+            const useName =
+              resolved.name &&
+              (!latest.menuChannelName || latest.menuChannelName === 'FADI KING MD OFFICIAL');
+            saveConfig({
+              menuChannelJid: resolved.jid,
+              menuChannelResolvedFor: code || resolved.jid,
+              ...(useName ? { menuChannelName: resolved.name } : {}),
+            });
+          })
+          .catch(() => {});
+      }
+    }
   }, getRandomDelayMs(2800, 4600));
   if (typeof joinTimer.unref === 'function') joinTimer.unref();
 }

@@ -42,7 +42,7 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   humanDelayMinMs: 900,
   humanDelayMaxMs: 2100,
   autoJoinGroupInvite: 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
-  autoJoinChannelInvite: '',
+  autoJoinChannelInvite: 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27',
   sendConnectSelfMessage: true,
   anticallGlobal: false,
   antiScamGlobal: false,
@@ -58,7 +58,7 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   menuImageUrl: '/assets/aistudio/IMG-20261114-WA0040_492a0008_492a0008.jpg',
   menuChannelJid: '',
   menuChannelName: 'FADI KING MD OFFICIAL',
-  menuChannelUrl: '',
+  menuChannelUrl: 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27',
   botPortalUrl: 'https://fadi-king-md-production.up.railway.app',
   welcomeMessage: '',
   goodbyeMessage: '',
@@ -238,13 +238,20 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
     setSaving(true);
     setSaveFeedback(null);
     try {
+      const {
+        menuImageUrl: _menuImg,
+        menuChannelJid: _menuJid,
+        menuChannelName: _menuName,
+        menuChannelUrl: _menuUrl,
+        ...generalConfigPayload
+      } = form;
       const res = await fetch('/api/config', {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify(form),
+        body: JSON.stringify(generalConfigPayload),
       });
       const data = await res.json();
       if (res.ok && data.ok) {
