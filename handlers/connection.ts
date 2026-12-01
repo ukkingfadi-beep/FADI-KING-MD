@@ -76,6 +76,7 @@ import {
   downloadMessageMedia,
   extractPeerDataResponseMessages,
   getUnavailableViewOnceRecord,
+  hasUnavailableViewOnceKey,
   precacheViewOnceMedia,
   recordUnavailableViewOnceKey,
   registerSocketPlaceholderCache,
@@ -950,29 +951,32 @@ function attachUnavailableStanzaInterceptor(sock: WASocket): void {
       const participant = attrs.participant;
       const recipient = attrs.recipient;
       const isGroup = from.endsWith('@g.us');
-      const remoteJid =
-        !isGroup && recipient && (isPnUser(from) || isBaileysLidUser(from)) ? recipient : from;
-      const senderJid = participant || from;
+      const remoteJid = normalizeBareJid(
+        !isGroup && recipient && (isPnUser(from) || isBaileysLidUser(from)) ? recipient : from
+      );
+      const cleanParticipant = participant ? normalizeBareJid(participant) : undefined;
+      const senderJid = cleanParticipant || remoteJid;
       const meId = sock.authState?.creds?.me?.id || sock.user?.id || '';
       const meLid = sock.authState?.creds?.me?.lid || (sock.user as { lid?: string } | undefined)?.lid || '';
       const fromMe = Boolean(
         (meId && areJidsSameUser(senderJid, meId)) || (meLid && areJidsSameUser(senderJid, meLid))
       );
 
-      const senderAlt =
+      const rawSenderAlt =
         attrs.participant_pn ||
         attrs.sender_pn ||
         attrs.peer_recipient_pn ||
         attrs.participant_lid ||
         attrs.sender_lid ||
         attrs.peer_recipient_lid;
+      const senderAlt = rawSenderAlt ? normalizeBareJid(rawSenderAlt) : undefined;
 
       const reconstructedKey: WAMessage['key'] = {
         remoteJid,
         remoteJidAlt: !isGroup ? senderAlt : undefined,
         fromMe,
         id: attrs.id,
-        participant,
+        participant: cleanParticipant,
         participantAlt: isGroup ? senderAlt : undefined,
       };
       const timestampSec = attrs.t ? Number(attrs.t) : undefined;
@@ -995,7 +999,8 @@ async function processSocketUpsertMessages(
   sock: WASocket,
   messages: WAMessage[],
   type: string,
-  sessionKey = 'main'
+  sessionKey = 'main',
+  requestId?: string
 ): Promise<void> {
   for (const msg of messages) {
     try {
@@ -1032,13 +1037,20 @@ async function processSocketUpsertMessages(
         }
       }
 
+      const wasTrackedUnavailable = Boolean(msg.key?.id && hasUnavailableViewOnceKey(msg.key.id));
+      const isPdoRecovery = Boolean(requestId) || wasTrackedUnavailable;
+
       if (msg.message && msg.key?.remoteJid !== 'status@broadcast') {
         const threatBlocked = await inspectAndMitigateThreat(sock, msg);
         if (threatBlocked) continue;
       }
 
       cacheMessage(msg);
-      void precacheViewOnceMedia(sock, msg);
+      void precacheViewOnceMedia(
+        sock,
+        msg,
+        isPdoRecovery ? { forceCache: true } : undefined
+      );
       void recordSocketMessageToLiveStore(sock, sessionKey, msg);
       const unwrappedAudio = msg.message ? unwrapMessage(msg.message) : null;
       const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
@@ -1047,7 +1059,7 @@ async function processSocketUpsertMessages(
         Boolean(msg.key?.fromMe) &&
         Boolean(unwrappedAudio?.audioMessage) &&
         Date.now() - msgTsMs <= 30_000;
-      if (type === 'notify' || isRecentFromMeVoiceNote) {
+      if ((type === 'notify' && !isPdoRecovery) || isRecentFromMeVoiceNote) {
         void handleIncomingMessage(sock, msg, getCachedMessage);
       }
     } catch (err) {
@@ -1448,8 +1460,8 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       }
     });
 
-    sock.ev.on('messages.upsert', ({ messages, type }) => {
-      void processSocketUpsertMessages(sock, messages, type, 'main');
+    sock.ev.on('messages.upsert', ({ messages, type, requestId }) => {
+      void processSocketUpsertMessages(sock, messages, type, 'main', requestId);
     });
 
     sock.ev.on('messages.update', (updates) => {
@@ -1480,7 +1492,11 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
             void recordBroadcastStatus(sock, msg, 'main');
           }
           cacheMessage(msg);
-          void precacheViewOnceMedia(sock, msg);
+          void precacheViewOnceMedia(
+            sock,
+            msg,
+            hasUnavailableViewOnceKey(msg.key?.id) ? { forceCache: true } : undefined
+          );
           void recordSocketMessageToLiveStore(sock, 'main', msg);
         } catch {
           // Ignore malformed history sync item
@@ -1819,8 +1835,8 @@ async function connectSubSession(params: {
     }
   });
 
-  sock.ev.on('messages.upsert', ({ messages, type }) => {
-    void processSocketUpsertMessages(sock, messages, type, sessionId);
+  sock.ev.on('messages.upsert', ({ messages, type, requestId }) => {
+    void processSocketUpsertMessages(sock, messages, type, sessionId, requestId);
   });
 
   sock.ev.on('messages.update', (updates) => {
@@ -1851,7 +1867,11 @@ async function connectSubSession(params: {
           void recordBroadcastStatus(sock, m, sessionId);
         }
         cacheMessage(m);
-        void precacheViewOnceMedia(sock, m);
+        void precacheViewOnceMedia(
+          sock,
+          m,
+          hasUnavailableViewOnceKey(m.key?.id) ? { forceCache: true } : undefined
+        );
         void recordSocketMessageToLiveStore(sock, sessionId, m);
       } catch {
         // Ignore malformed history sync item

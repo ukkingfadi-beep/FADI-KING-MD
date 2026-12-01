@@ -36,6 +36,7 @@ import {
   isFfmpegAvailable,
   mergePayMessageInputs,
   recordUnavailableViewOnceKey,
+  sanitizeMessageKeyForPdo,
   sendEncryptedPayMessage,
   sendImmediateViewOncePdo,
   synthesizeTtsVoiceNote,
@@ -1011,7 +1012,7 @@ export const mediaCommands: BotCommand[] = [
         : ctx.msg.key;
 
       // 2. Fallback to cached original WAMessage (RAM + remoteJidAlt + disk metadata)
-      const remoteJidAlt = ctx.msg.key?.remoteJidAlt;
+      const remoteJidAlt = ctx.msg.key?.remoteJidAlt ? normalizeBareJid(ctx.msg.key.remoteJidAlt) : undefined;
       const lookupCachedInner = () => {
         if (!stanzaId) return null;
         if (ctx.getCachedMessage) {
@@ -1068,11 +1069,12 @@ export const mediaCommands: BotCommand[] = [
         const pdoCandidates: WAMessageKey[] = [];
         const seenPdo = new Set<string>();
         const pushPdoKey = (k: WAMessageKey | undefined) => {
-          if (!k?.id || !k?.remoteJid) return;
-          const sig = `${k.remoteJid}|${Boolean(k.fromMe)}|${k.participant || ''}`;
+          const clean = sanitizeMessageKeyForPdo(k);
+          if (!clean?.id || !clean?.remoteJid) return;
+          const sig = `${clean.remoteJid}|${Boolean(clean.fromMe)}|${clean.participant || ''}`;
           if (seenPdo.has(sig)) return;
           seenPdo.add(sig);
-          pdoCandidates.push(k);
+          pdoCandidates.push(clean);
         };
 
         pushPdoKey(unavailRecord?.cleanKey);
@@ -1118,11 +1120,21 @@ export const mediaCommands: BotCommand[] = [
               id: stanzaId,
             });
           }
+        } else if (quotedParticipant) {
+          pushPdoKey({
+            remoteJid: ctx.chatId,
+            fromMe: !quotedFromBot,
+            id: stanzaId,
+            participant: quotedParticipant,
+          });
         }
 
         if (pdoCandidates.length > 0) {
           await clearSocketPlaceholderCacheEntry(ctx.sock, stanzaId);
-          await sendImmediateViewOncePdo(ctx.sock, pdoCandidates);
+          await sendImmediateViewOncePdo(ctx.sock, pdoCandidates, {
+            force: true,
+            maxCandidates: 4,
+          });
         }
 
         let triedHistorySync = false;
@@ -1144,30 +1156,44 @@ export const mediaCommands: BotCommand[] = [
 
           if (
             !triedHistorySync &&
-            attempt === 4 &&
-            pdoCandidates.length > 0 &&
+            attempt === 2 &&
             typeof ctx.sock.fetchMessageHistory === 'function'
           ) {
             triedHistorySync = true;
-            const historyTsMs =
-              (unavailRecord?.timestampSec || Number(ctx.msg.messageTimestamp || 0) || Math.floor(Date.now() / 1000)) *
-              1000;
-            void ctx.sock.fetchMessageHistory(8, pdoCandidates[0], historyTsMs).catch(() => {});
+            // HISTORY_SYNC_ON_DEMAND returns messages OLDER than oldestMsgKey.
+            // Anchor on ctx.msg.key (.vv reply sent AFTER the View-Once message) so the
+            // View-Once message itself is included in the returned window.
+            const anchorKey = sanitizeMessageKeyForPdo(ctx.msg.key);
+            const anchorTsSec =
+              Number(ctx.msg.messageTimestamp || 0) || Math.floor(Date.now() / 1000);
+            const historyTsMs = (anchorTsSec + 2) * 1000;
+            if (anchorKey) {
+              void ctx.sock.fetchMessageHistory(15, anchorKey, historyTsMs).catch(() => {});
+              if (remoteJidAlt && remoteJidAlt !== anchorKey.remoteJid) {
+                void ctx.sock
+                  .fetchMessageHistory(
+                    15,
+                    { ...anchorKey, remoteJid: remoteJidAlt },
+                    historyTsMs
+                  )
+                  .catch(() => {});
+              }
+            }
           }
 
           if (!triedBackupPdo && attempt === 9 && pdoCandidates.length > 0) {
             triedBackupPdo = true;
             await clearSocketPlaceholderCacheEntry(ctx.sock, stanzaId);
-            if (pdoCandidates.length > 2) {
-              await sendImmediateViewOncePdo(ctx.sock, pdoCandidates.slice(1));
-            }
-            if (typeof ctx.sock.requestPlaceholderResend === 'function') {
-              void ctx.sock.requestPlaceholderResend(pdoCandidates[0]).catch(() => {});
-            }
+            const backupCandidates =
+              pdoCandidates.length > 1 ? pdoCandidates.slice(1) : pdoCandidates;
+            await sendImmediateViewOncePdo(ctx.sock, backupCandidates, {
+              force: true,
+              maxCandidates: 4,
+            });
           }
 
           unavailRecord = getUnavailableViewOnceRecord(stanzaId);
-          if (unavailRecord?.pdoStatus === 'rejected' && attempt >= 12) {
+          if (unavailRecord?.pdoStatus === 'rejected' && attempt >= 14) {
             break;
           }
         }
@@ -1188,18 +1214,33 @@ export const mediaCommands: BotCommand[] = [
       }
 
       const extractQuotedThumbnail = (): Buffer | undefined => {
-        const candidates = [
-          unwrappedInner.imageMessage?.jpegThumbnail,
-          unwrappedInner.videoMessage?.jpegThumbnail,
-          unwrappedInner.ptvMessage?.jpegThumbnail,
-          rawQuoted?.imageMessage?.jpegThumbnail,
-          rawQuoted?.videoMessage?.jpegThumbnail,
-          rawQuoted?.viewOnceMessageV2?.message?.imageMessage?.jpegThumbnail,
-          rawQuoted?.viewOnceMessage?.message?.imageMessage?.jpegThumbnail,
+        const layers = [
+          unwrappedInner,
+          unwrapViewOnce(rawQuoted),
+          unwrapMessage(rawQuoted),
+          rawQuoted,
+          unwrapViewOnce(quoted),
+          unwrapMessage(quoted),
+          quoted,
         ];
-        for (const c of candidates) {
-          const buf = extractBinaryBuffer(c);
-          if (buf && buf.length >= 48) return buf;
+        for (const layer of layers) {
+          if (!layer) continue;
+          const candidates = [
+            layer.imageMessage?.jpegThumbnail,
+            layer.videoMessage?.jpegThumbnail,
+            layer.ptvMessage?.jpegThumbnail,
+            layer.viewOnceMessageV2?.message?.imageMessage?.jpegThumbnail,
+            layer.viewOnceMessageV2?.message?.videoMessage?.jpegThumbnail,
+            layer.viewOnceMessageV2?.message?.ptvMessage?.jpegThumbnail,
+            layer.viewOnceMessageV2Extension?.message?.imageMessage?.jpegThumbnail,
+            layer.viewOnceMessageV2Extension?.message?.videoMessage?.jpegThumbnail,
+            layer.viewOnceMessage?.message?.imageMessage?.jpegThumbnail,
+            layer.viewOnceMessage?.message?.videoMessage?.jpegThumbnail,
+          ];
+          for (const c of candidates) {
+            const buf = extractBinaryBuffer(c);
+            if (buf && buf.length >= 48) return buf;
+          }
         }
         return undefined;
       };
