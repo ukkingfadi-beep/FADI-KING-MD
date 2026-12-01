@@ -243,6 +243,20 @@ async function startServer(): Promise<void> {
       const rawPhone = String(req.body?.phone || '');
       const accessToken = String(req.body?.token || '');
       const targetMode = req.body?.target === 'main' ? 'main' : 'vip';
+      const rawDigits = rawPhone.replace(/[^0-9]/g, '');
+      if (/^0[0-9]{7,14}$/.test(rawDigits)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Include your country code without leading 0 (e.g. 923001234567 instead of 03001234567).',
+        });
+      }
+      if (/^9203[0-9]{9}$/.test(rawDigits)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Remove the extra 0 after country code 92 (enter 923XXXXXXXXX instead of 9203XXXXXXXXX).',
+        });
+      }
+
       const cleanPhone = normalizePhone(rawPhone);
 
       if (!isValidPhone(cleanPhone)) {
@@ -364,7 +378,7 @@ async function startServer(): Promise<void> {
 
       if (targetMode === 'main') {
         await startMainBot({ pairingPhone: cleanPhone });
-        for (let i = 0; i < 28; i += 1) {
+        for (let i = 0; i < 45; i += 1) {
           const snap = getBotSnapshot();
           if (snap.pairingCode) {
             return res.json({
@@ -377,6 +391,7 @@ async function startServer(): Promise<void> {
             });
           }
           if (snap.lastError) {
+            pairingRateLimiter.reset(`pair-cd:${cleanPhone}`);
             return res.status(502).json({ ok: false, error: snap.lastError });
           }
           await new Promise((r) => setTimeout(r, 300));
@@ -390,6 +405,7 @@ async function startServer(): Promise<void> {
 
       const result = await requestVipSubPairingCode(cleanPhone, 'dashboard');
       if (!result.success || !result.code) {
+        pairingRateLimiter.reset(`pair-cd:${cleanPhone}`);
         return res.status(502).json({
           ok: false,
           error: result.error || 'WhatsApp did not return a pairing code.',

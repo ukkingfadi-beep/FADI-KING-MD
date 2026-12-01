@@ -6,6 +6,7 @@ import {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isLidUser as isBaileysLidUser,
   isPnUser,
   makeCacheableSignalKeyStore,
@@ -223,15 +224,33 @@ async function getBaileysMessage(key: WAMessageKey) {
 let cachedWaVersion: [number, number, number] | undefined;
 let waVersionFetchedAt = 0;
 
+function invalidateWaVersionCache(): void {
+  cachedWaVersion = undefined;
+  waVersionFetchedAt = 0;
+}
+
 async function getFastWaVersion(): Promise<[number, number, number] | undefined> {
   const now = Date.now();
   if (cachedWaVersion && now - waVersionFetchedAt < 6 * 60 * 60 * 1000) {
     return cachedWaVersion;
   }
   try {
+    const webRes = await Promise.race([
+      fetchLatestWaWebVersion({}),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+    ]);
+    if (webRes && !('error' in webRes && webRes.error) && Array.isArray(webRes.version)) {
+      cachedWaVersion = webRes.version;
+      waVersionFetchedAt = now;
+      return cachedWaVersion;
+    }
+  } catch {
+    // Fall through to bundled Baileys version fallback
+  }
+  try {
     const res = await Promise.race([
       fetchLatestBaileysVersion(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1800)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
     ]);
     if (res && Array.isArray(res.version)) {
       cachedWaVersion = res.version;
@@ -272,6 +291,121 @@ function isTerminalDisconnect(statusCode: number | undefined): boolean {
     statusCode === 401 ||
     statusCode === 403
   );
+}
+
+function findBinaryChild(node: BinaryNode | undefined, tag: string): BinaryNode | undefined {
+  if (!node || !Array.isArray(node.content)) return undefined;
+  return node.content.find(
+    (child): child is BinaryNode => typeof child === 'object' && child !== null && child.tag === tag
+  );
+}
+
+async function requestVerifiedPairingCode(params: {
+  sock: WASocket;
+  cleanPhone: string;
+  saveCreds: () => Promise<void>;
+}): Promise<string> {
+  const { sock, cleanPhone, saveCreds } = params;
+  if (isSocketWsDead(sock)) {
+    throw new Error('WhatsApp socket closed before pairing code registration.');
+  }
+
+  const ws = (sock as unknown as {
+    ws?: {
+      isOpen?: boolean;
+      on?: (ev: string, fn: (...args: unknown[]) => void) => void;
+      off?: (ev: string, fn: (...args: unknown[]) => void) => void;
+    };
+  }).ws;
+
+  let settled = false;
+  let generatedFormattedCode = '';
+  let resolveConfirm!: () => void;
+  let rejectConfirm!: (err: Error) => void;
+
+  const confirmPromise = new Promise<void>((resolve, reject) => {
+    resolveConfirm = resolve;
+    rejectConfirm = reject;
+  });
+
+  const onIqNode = (rawNode: unknown) => {
+    if (settled) return;
+    const node = rawNode as BinaryNode | undefined;
+    if (!node || node.tag !== 'iq') return;
+    const iqType = node.attrs?.type;
+    const linkReg = findBinaryChild(node, 'link_code_companion_reg');
+    if (iqType === 'result' && linkReg) {
+      settled = true;
+      resolveConfirm();
+      return;
+    }
+    if (iqType === 'error') {
+      const errNode = findBinaryChild(node, 'error');
+      const errCode = Number(errNode?.attrs?.code || 0);
+      const errText = errNode?.attrs?.text || '';
+      settled = true;
+      if (errCode === 429) {
+        rejectConfirm(
+          new Error('WhatsApp temporarily rate-limited pairing for this number. Wait a few minutes and try again.')
+        );
+      } else if (errCode === 400 || errCode === 404 || errCode === 406) {
+        rejectConfirm(
+          new Error(
+            `WhatsApp rejected pairing for +${cleanPhone} (error ${errCode}${errText ? `: ${errText}` : ''}). Verify the phone number and country code.`
+          )
+        );
+      } else {
+        rejectConfirm(
+          new Error(
+            `WhatsApp pairing error${errCode ? ` (${errCode})` : ''}${errText ? `: ${errText}` : '.'}`
+          )
+        );
+      }
+    }
+  };
+
+  const onConnectionUpdate = (upd: { connection?: string; lastDisconnect?: { error?: unknown } }) => {
+    if (settled) return;
+    if (upd.connection === 'close') {
+      const statusCode = (upd.lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
+      if (statusCode === 405) {
+        invalidateWaVersionCache();
+      }
+      const msg =
+        statusCode === 405
+          ? 'WhatsApp rejected client handshake (405). Refreshed client version — please try again.'
+          : (upd.lastDisconnect?.error as Error | undefined)?.message ||
+            'WhatsApp connection closed before confirming pairing code.';
+      settled = true;
+      rejectConfirm(new Error(msg));
+    }
+  };
+
+  ws?.on?.('CB:iq', onIqNode);
+  sock.ev.on('connection.update', onConnectionUpdate);
+
+  const settleTimer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    if (isSocketWsDead(sock) || ws?.isOpen === false) {
+      rejectConfirm(new Error('WhatsApp connection dropped before pairing code confirmation.'));
+    } else {
+      resolveConfirm();
+    }
+  }, 3800);
+
+  try {
+    const rawCode = await sock.requestPairingCode(cleanPhone);
+    generatedFormattedCode = formatPairingCode(rawCode);
+    await saveCreds().catch(() => {});
+    await confirmPromise;
+    return generatedFormattedCode;
+  } finally {
+    settled = true;
+    clearTimeout(settleTimer);
+    ws?.off?.('CB:iq', onIqNode);
+    sock.ev.off('connection.update', onConnectionUpdate);
+  }
 }
 
 const lastConnectNoticeAt = new Map<string, number>();
@@ -1042,6 +1176,10 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
   }
 
   try {
+    if (options?.pairingPhone && !hasSavedSessionAuth('main')) {
+      await clearSessionAuth('main');
+    }
+
     const [{ state, saveCreds }, version] = await Promise.all([
       useMongoAuthState('main'),
       getFastWaVersion(),
@@ -1058,7 +1196,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       version,
       logger: silentPino as unknown as Parameters<typeof makeWASocket>[0]['logger'],
       printQRInTerminal: false,
-      browser: Browsers.ubuntu('Chrome'),
+      browser: Browsers.macOS('Chrome'),
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(
@@ -1085,7 +1223,10 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     mainSock = sock;
     registerSocketPlaceholderCache(sock, sharedPlaceholderResendCache);
     attachUnavailableStanzaInterceptor(sock);
-    sock.ev.on('creds.update', async () => {
+    sock.ev.on('creds.update', async (update) => {
+      if (update && typeof update === 'object') {
+        Object.assign(state.creds, update);
+      }
       await saveCreds();
     });
 
@@ -1100,22 +1241,31 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       if (mainPairingTriggered || !options?.pairingPhone || mainSock !== sock || sock.authState.creds.registered) {
         return;
       }
+      if (isSocketWsDead(sock)) {
+        return;
+      }
       mainPairingTriggered = true;
       const cleanPhone = normalizePhone(options.pairingPhone);
       try {
-        const rawCode = await sock.requestPairingCode(cleanPhone);
-        botState.pairingCode = formatPairingCode(rawCode);
+        const verifiedCode = await requestVerifiedPairingCode({
+          sock,
+          cleanPhone,
+          saveCreds,
+        });
+        if (mainSock !== sock) return;
+        botState.pairingCode = verifiedCode;
         botState.status = 'pairing_ready';
         vipStore.recordPairingSuccess(cleanPhone);
         vipStore.logPairingAttempt({
           number: cleanPhone,
           status: 'authorized',
-          reason: 'Main bot 8-digit pairing code generated',
+          reason: 'Main bot 8-digit pairing code confirmed by WhatsApp',
           codePreview: `${botState.pairingCode.slice(0, 4)}-****`,
           source: 'dashboard',
         });
-        logger.info('connection', `Generated 8-digit pairing code for +${cleanPhone}`);
+        logger.info('connection', `Confirmed 8-digit pairing code for +${cleanPhone}`);
       } catch (err) {
+        botState.pairingCode = null;
         botState.lastError = (err as Error).message;
         logger.error('connection', `Pairing code request failed: ${(err as Error).message}`);
       }
@@ -1123,8 +1273,11 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
 
     if (options?.pairingPhone && !state.creds.registered) {
       mainFallbackTimer = setTimeout(() => {
-        void triggerMainPairing();
-      }, 900);
+        const wsOpen = Boolean((sock as unknown as { ws?: { isOpen?: boolean } }).ws?.isOpen);
+        if (wsOpen && !isSocketWsDead(sock)) {
+          void triggerMainPairing();
+        }
+      }, 5000);
     }
 
     sock.ev.on('connection.update', async (update) => {
@@ -1178,6 +1331,9 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         if (mainFallbackTimer) clearTimeout(mainFallbackTimer);
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const reasonText = (lastDisconnect?.error as Error | undefined)?.message || 'Connection closed';
+        if (statusCode === 405) {
+          invalidateWaVersionCache();
+        }
         botState.connectedUser = null;
         if (mainSock === sock) {
           mainSock = null;
@@ -1204,6 +1360,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         // CRITICAL: On 515 restartRequired (immediately after pairing code/QR scan), reconnect instantly!
         if (statusCode === DisconnectReason.restartRequired) {
           botState.status = 'connecting';
+          botState.pairingCode = null;
           botState.lastError = null;
           logger.info('connection', 'WhatsApp pairing verified (515). Completing fast socket handshake...');
           reconnectTimer = setTimeout(() => {
@@ -1216,9 +1373,16 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
           return;
         }
 
+        botState.pairingCode = null;
+
         vipStore.markSessionStatus('main', 'offline');
         botState.status = 'disconnected';
-        botState.lastError = reasonText;
+        if (statusCode === 405) {
+          botState.lastError =
+            'WhatsApp rejected client handshake (405). Refreshed client version — please try again.';
+        } else if (!botState.lastError || !options?.pairingPhone) {
+          botState.lastError = reasonText;
+        }
 
         if (hasSavedSessionAuth('main')) {
           botState.reconnectAttempts += 1;
@@ -1404,7 +1568,7 @@ async function connectSubSession(params: {
     version,
     logger: silentPino as unknown as Parameters<typeof makeWASocket>[0]['logger'],
     printQRInTerminal: false,
-    browser: Browsers.ubuntu('Chrome'),
+    browser: Browsers.macOS('Chrome'),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(
@@ -1439,7 +1603,10 @@ async function connectSubSession(params: {
   };
 
   vipSubSockets.set(sessionId, { sock, info: sessionInfo });
-  sock.ev.on('creds.update', async () => {
+  sock.ev.on('creds.update', async (update) => {
+    if (update && typeof update === 'object') {
+      Object.assign(state.creds, update);
+    }
     await saveCreds();
   });
 
@@ -1449,53 +1616,73 @@ async function connectSubSession(params: {
       let settled = false;
       let requested = false;
 
+      const cleanupListeners = () => {
+        clearTimeout(fallbackTimer);
+        clearTimeout(hardTimeout);
+        sock.ev.off('connection.update', onPairConnUpdate);
+      };
+
       const executePairingRequest = async () => {
         if (settled || requested) return;
         requested = true;
         try {
-          const raw = await sock.requestPairingCode(cleanPhone);
+          const verifiedCode = await requestVerifiedPairingCode({
+            sock,
+            cleanPhone,
+            saveCreds,
+          });
+          if (settled) return;
           settled = true;
-          clearTimeout(fallbackTimer);
-          clearTimeout(hardTimeout);
-          resolve(formatPairingCode(raw));
+          cleanupListeners();
+          resolve(verifiedCode);
         } catch (err) {
+          if (settled) return;
           settled = true;
-          clearTimeout(fallbackTimer);
-          clearTimeout(hardTimeout);
+          cleanupListeners();
           reject(err);
         }
       };
 
-      // Trigger immediately on QR event, or fast 850ms fallback
+      // Trigger immediately upon receiving pair-device QR handshake; only fall back at 5s if WS is already open
       const fallbackTimer = setTimeout(() => {
-        void executePairingRequest();
-      }, 850);
+        const wsOpen = Boolean((sock as unknown as { ws?: { isOpen?: boolean } }).ws?.isOpen);
+        if (wsOpen && !isSocketWsDead(sock)) {
+          void executePairingRequest();
+        }
+      }, 5000);
 
       const hardTimeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          clearTimeout(fallbackTimer);
+          cleanupListeners();
           reject(new Error('WhatsApp handshake timed out. Please try again.'));
         }
       }, 15000);
 
-      sock.ev.on('connection.update', (upd) => {
+      const onPairConnUpdate = (upd: { qr?: string; connection?: string; lastDisconnect?: { error?: unknown } }) => {
         if (upd.qr && !requested && !settled) {
           clearTimeout(fallbackTimer);
           void executePairingRequest();
         }
         if (upd.connection === 'close' && !settled) {
-          clearTimeout(fallbackTimer);
-          clearTimeout(hardTimeout);
+          const statusCode = (upd.lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
+          if (statusCode === 405) {
+            invalidateWaVersionCache();
+          }
           settled = true;
+          cleanupListeners();
           reject(
             new Error(
-              (upd.lastDisconnect?.error as Error | undefined)?.message ||
-                'WhatsApp socket closed before pairing'
+              statusCode === 405
+                ? 'WhatsApp rejected client handshake (405). Refreshed client version — please try again.'
+                : (upd.lastDisconnect?.error as Error | undefined)?.message ||
+                  'WhatsApp socket closed before pairing'
             )
           );
         }
-      });
+      };
+
+      sock.ev.on('connection.update', onPairConnUpdate);
     });
   }
 
@@ -1522,6 +1709,9 @@ async function connectSubSession(params: {
     } else if (connection === 'close') {
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       const reasonText = (lastDisconnect?.error as Error | undefined)?.message || 'Disconnected';
+      if (statusCode === 405) {
+        invalidateWaVersionCache();
+      }
 
       if (isTerminalDisconnect(statusCode)) {
         sessionInfo.status = 'logged_out';
@@ -1684,6 +1874,7 @@ export async function requestVipSubPairingCode(
   const cleanPhone = normalizePhone(phone);
   const sessionId = `vip_${cleanPhone}`;
 
+  let createdSock: WASocket | null = null;
   try {
     const existingTimer = vipReconnectTimers.get(sessionId);
     if (existingTimer) {
@@ -1704,11 +1895,12 @@ export async function requestVipSubPairingCode(
     await clearSessionAuth(sessionId);
     pendingFreshPairs.add(sessionId);
 
-    const { info, pairingCodePromise } = await connectSubSession({
+    const { sock, info, pairingCodePromise } = await connectSubSession({
       sessionId,
       cleanPhone,
       requestPairingCode: true,
     });
+    createdSock = sock;
 
     const code = await pairingCodePromise!;
     info.status = 'pairing_ready';
@@ -1717,13 +1909,23 @@ export async function requestVipSubPairingCode(
     vipStore.logPairingAttempt({
       number: cleanPhone,
       status: 'authorized',
-      reason: '8-digit WhatsApp pairing code generated',
+      reason: '8-digit WhatsApp pairing code confirmed',
       codePreview: `${code.slice(0, 4)}-****`,
       source,
     });
-    logger.info('pairing', `8-digit code ready for +${cleanPhone}`);
+    logger.info('pairing', `Confirmed 8-digit code ready for +${cleanPhone}`);
     return { success: true, code, sessionId };
   } catch (err) {
+    if (createdSock) {
+      try {
+        createdSock.end(undefined);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+    vipSubSockets.delete(sessionId);
+    pendingFreshPairs.delete(sessionId);
+    await clearSessionAuth(sessionId).catch(() => {});
     const errMsg = (err as Error).message || 'Pairing request failed';
     vipStore.logPairingAttempt({
       number: cleanPhone,

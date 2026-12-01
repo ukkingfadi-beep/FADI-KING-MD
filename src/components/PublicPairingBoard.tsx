@@ -180,6 +180,10 @@ export function PublicPairingBoard({
   const isPairedPhoneConnected = Boolean(displayedPhone && pairStatus === 'connected');
   const isCompletingHandshake = Boolean(displayedPhone && pairStatus === 'connecting');
   const activeFeatureObj = CORE_SECURITY_FEATURES.find((f) => f.id === selectedFeature) || null;
+  const rawTypedDigits = phone.replace(/[^0-9]/g, '');
+  const hasLeadingZero = /^0[0-9]{6,}$/.test(rawTypedDigits);
+  const hasPkTrunkZero = /^9203[0-9]{5,}$/.test(rawTypedDigits);
+  const previewNormalizedPhone = rawTypedDigits.replace(/^0+/, '');
 
   return (
     <div className="max-w-3xl mx-auto space-y-8">
@@ -328,6 +332,20 @@ export function PublicPairingBoard({
                 )}
               </div>
 
+              {rawTypedDigits.length >= 4 && (
+                <p
+                  className={`text-[11px] sm:text-xs px-2 ${
+                    hasLeadingZero || hasPkTrunkZero ? 'text-amber-300' : 'text-[#A9A2C8]'
+                  }`}
+                >
+                  {hasLeadingZero
+                    ? 'Include country code without leading 0 (e.g. 923001234567 instead of 03001234567).'
+                    : hasPkTrunkZero
+                      ? 'Remove extra 0 after 92 (use 923XXXXXXXXX instead of 9203XXXXXXXXX).'
+                      : `Linking WhatsApp account: +${previewNormalizedPhone} — must match your active phone number.`}
+                </p>
+              )}
+
               <button
                 type="submit"
                 disabled={loading}
@@ -431,6 +449,10 @@ export function PublicPairingBoard({
                   <div className="mt-1.5 text-3xl font-bold font-mono tracking-[0.18em] tabular-nums text-white">
                     {displayedCode}
                   </div>
+                  <p className="text-[11px] text-[#B8B1D6] mt-1">
+                    Open WhatsApp → Linked Devices → Link with phone number instead
+                    {displayedPhone ? ` (+${displayedPhone})` : ''}.
+                  </p>
                 </div>
 
                 <button
