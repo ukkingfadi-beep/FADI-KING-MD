@@ -137,35 +137,36 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, connected: activeConnected, uptimeSeconds: snap.uptimeSeconds });
   });
 
-  let readyError: Error | null = null;
-  let viteMiddleware: express.RequestHandler | null = null;
+  let dbReadyError: Error | null = null;
   let viteInstance: { close: () => Promise<void> } | null = null;
 
-  const readyPromise = (async () => {
-    const dbInitPromise = initDatabase().then(() => {
+  const dbReadyPromise = initDatabase()
+    .then(() => {
       initializeSavedSessionOnBoot();
+    })
+    .catch((err) => {
+      dbReadyError = err instanceof Error ? err : new Error(String(err));
+      logger.error('server', `Database startup initialization failed: ${dbReadyError.message}`);
     });
 
-    if (isDev) {
-      const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true, hmr: false, ws: false },
-        appType: 'spa',
-      });
-      viteInstance = vite;
-      viteMiddleware = vite.middlewares;
+  let viteMiddleware: express.RequestHandler | null = null;
+  if (isDev) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    viteInstance = vite;
+    viteMiddleware = vite.middlewares;
+  }
+
+  app.use('/api', async (req, res, next) => {
+    if (req.path === '/health') {
+      return next();
     }
-
-    await dbInitPromise;
-  })().catch((err) => {
-    readyError = err instanceof Error ? err : new Error(String(err));
-    logger.error('server', `Startup initialization failed: ${readyError.message}`);
-  });
-
-  app.use(async (_req, res, next) => {
-    await readyPromise;
-    if (readyError) {
-      return res.status(500).json({ ok: false, error: readyError.message });
+    await dbReadyPromise;
+    if (dbReadyError) {
+      return res.status(500).json({ ok: false, error: dbReadyError.message });
     }
     return next();
   });
@@ -1492,13 +1493,8 @@ async function startServer(): Promise<void> {
   });
 
   // Mount Vite in dev or serve built static files in production
-  if (isDev) {
-    app.use((req, res, next) => {
-      if (viteMiddleware) {
-        return viteMiddleware(req, res, next);
-      }
-      return next();
-    });
+  if (isDev && viteMiddleware) {
+    app.use(viteMiddleware);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -1545,7 +1541,7 @@ async function startServer(): Promise<void> {
       // Ignore database close error on shutdown
     }
     void viteInstance?.close().catch(() => {});
-    httpServer.closeAllConnections?.();
+    httpServer.closeIdleConnections?.();
     httpServer.close(() => {
       process.exit(0);
     });

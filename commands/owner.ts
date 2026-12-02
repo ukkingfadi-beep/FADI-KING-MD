@@ -26,6 +26,7 @@ import {
 import { getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { executeMultiReport, reportStore } from '../utils/reportStore.ts';
 import { vipStore } from '../utils/vipStore.ts';
+import { maskApiKeyPreview } from '../utils/voiceChanger.ts';
 import type { BotCommand, CommandContext } from './types.ts';
 
 function sleep(ms: number): Promise<void> {
@@ -575,11 +576,43 @@ export const ownerCommands: BotCommand[] = [
     aliases: ['gpt', 'assistant', 'chatbot'],
     category: 'owner',
     description: 'Jis group mein .ai on kare sirf wahan har sawal ka automatic reply kare, ya direct sawal puchhe',
-    usage: 'ai <on|off|status|global on|global off|your question>',
+    usage: 'ai <on|off|status|setkey|global on|global off|your question>',
     execute: async (ctx) => {
       const arg0 = ctx.args[0]?.toLowerCase();
       const arg1 = ctx.args[1]?.toLowerCase();
       const cfg = loadConfig();
+
+      if (arg0 === 'setkey' || arg0 === 'key') {
+        if (!ctx.isOwner) {
+          const msg = `Access Denied: \`${ctx.prefix}ai setkey\` is restricted to the Bot Owner.`;
+          await ctx.reply(msg);
+          return msg;
+        }
+        const rawKeyArg = (ctx.args[1] || '').trim();
+        if (!rawKeyArg || rawKeyArg.toLowerCase() === 'status') {
+          const dbKey = vipStore.getRuntimeApiKeys().geminiApiKey;
+          const preview = maskApiKeyPreview(dbKey || process.env.GEMINI_API_KEY);
+          const source = dbKey ? 'Database Override' : process.env.GEMINI_API_KEY ? 'Server Environment' : 'Not Set';
+          const msg = `🔑 *Gemini AI API Key*\n• Status: \`${preview}\` (${source})\n• Update: \`${ctx.prefix}ai setkey <GEMINI_API_KEY>\`\n• Reset to env: \`${ctx.prefix}ai setkey clear\``;
+          await ctx.reply(msg);
+          return msg;
+        }
+        if (rawKeyArg.toLowerCase() === 'clear' || rawKeyArg.toLowerCase() === 'reset') {
+          vipStore.setRuntimeApiKeys({ geminiApiKey: null });
+          const msg = `🔑 Cleared DB-saved Gemini API key override.`;
+          await ctx.reply(msg);
+          return msg;
+        }
+        if (!(rawKeyArg.startsWith('AQ.') || rawKeyArg.startsWith('AIza')) || rawKeyArg.length < 20) {
+          const msg = `❌ Unrecognized Gemini API key format. Keys start with \`AQ....\` or \`AIza...\`.`;
+          await ctx.reply(msg);
+          return msg;
+        }
+        vipStore.setRuntimeApiKeys({ geminiApiKey: rawKeyArg });
+        const msg = `✅ *Gemini AI API Key Saved Securely on Server*\n• Key: \`${maskApiKeyPreview(rawKeyArg)}\`\n• Stored in persistent server database.`;
+        await ctx.reply(msg);
+        return msg;
+      }
 
       if (arg0 === 'global') {
         if (!ctx.isOwner) {

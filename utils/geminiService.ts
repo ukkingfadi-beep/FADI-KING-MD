@@ -2,13 +2,13 @@ import { GoogleGenAI } from '@google/genai';
 import { vipStore } from './vipStore.ts';
 
 function readRawGeminiKey(): string {
-  const envKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (envKey && envKey !== 'MY_GEMINI_API_KEY') {
-    return envKey;
-  }
   const dbKey = (vipStore.getRuntimeApiKeys().geminiApiKey || '').trim();
   if (dbKey && dbKey !== 'MY_GEMINI_API_KEY') {
     return dbKey;
+  }
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (envKey && envKey !== 'MY_GEMINI_API_KEY') {
+    return envKey;
   }
   return '';
 }
@@ -113,7 +113,17 @@ export async function generateAiChatReply(
   try {
     response = await callModel('gemini-4-hydrogen');
   } catch {
-    response = await callModel('gemini-3.1-flash-lite');
+    try {
+      response = await callModel('gemini-3.1-flash-lite');
+    } catch (err) {
+      const msg = String((err as Error)?.message || err || '');
+      if (/503|UNAVAILABLE|high demand|overloaded|timed out/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 1200));
+        response = await callModel('gemini-3.1-flash-lite');
+      } else {
+        throw err;
+      }
+    }
   }
 
   const text = (response.text || '').trim();
