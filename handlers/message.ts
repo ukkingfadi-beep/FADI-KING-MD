@@ -265,11 +265,30 @@ async function notifyIfMentionedAfk(
   }
 }
 
-function markProcessed(id: string | undefined | null): boolean {
+export interface IncomingMessageHandlerOptions {
+  sessionKey?: string;
+  onConnectionLost?: (err: unknown) => void;
+}
+
+export function isTransportDisconnectError(err: unknown): boolean {
+  const msg = String((err as Error | undefined)?.message || err || '');
+  const code = Number(
+    (err as { output?: { statusCode?: number }; statusCode?: number } | undefined)?.output?.statusCode ??
+      (err as { statusCode?: number } | undefined)?.statusCode ??
+      0
+  );
+  if (code === 408 || code === 428 || code === 440 || code === 503 || code === 515) {
+    return true;
+  }
+  return /connection closed|connection lost|timed out|not connected|stream errored|websocket/i.test(msg);
+}
+
+function markProcessed(id: string | undefined | null, sessionKey = 'main'): boolean {
   if (!id) return true;
-  if (processedMsgIds.has(id)) return false;
-  processedMsgIds.add(id);
-  if (processedMsgIds.size > 600) {
+  const scopedKey = `${sessionKey || 'main'}:${id}`;
+  if (processedMsgIds.has(scopedKey)) return false;
+  processedMsgIds.add(scopedKey);
+  if (processedMsgIds.size > 1500) {
     const first = processedMsgIds.values().next().value;
     if (first) processedMsgIds.delete(first);
   }
@@ -279,8 +298,16 @@ function markProcessed(id: string | undefined | null): boolean {
 export async function handleIncomingMessage(
   sock: WASocket,
   msg: WAMessage,
-  getCachedMessage?: (chatId: string, msgId: string) => WAMessage | undefined
+  getCachedMessage?: (chatId: string, msgId: string) => WAMessage | undefined,
+  sessionOrOptions?: string | IncomingMessageHandlerOptions
 ): Promise<void> {
+  const handlerOpts: IncomingMessageHandlerOptions =
+    typeof sessionOrOptions === 'string'
+      ? { sessionKey: sessionOrOptions }
+      : sessionOrOptions || {};
+  const sessionKey = handlerOpts.sessionKey || 'main';
+  const onConnectionLost = handlerOpts.onConnectionLost;
+
   try {
     if (!msg.message || !msg.key?.remoteJid) return;
     const cfg = loadConfig();
@@ -303,7 +330,7 @@ export async function handleIncomingMessage(
 
     if (await inspectAndMitigateThreat(sock, msg)) return;
 
-    if (!markProcessed(msg.key.id)) return;
+    if (!markProcessed(msg.key.id, sessionKey)) return;
 
     const chatId = msg.key.remoteJid;
     const isGroup = chatId.endsWith('@g.us');
@@ -664,6 +691,9 @@ export async function handleIncomingMessage(
           }
         } catch (aiErr) {
           logger.error('ai', `AI auto-reply failed: ${(aiErr as Error).message}`);
+          if (isTransportDisconnectError(aiErr)) {
+            onConnectionLost?.(aiErr);
+          }
         }
       }
       return;
@@ -910,12 +940,23 @@ export async function handleIncomingMessage(
     } catch (cmdErr) {
       const errText = (cmdErr as Error).message || 'Unexpected error';
       logger.error('messageHandler', `Command ${matchedPrefix}${command.name} failed: ${errText}`);
+      if (isTransportDisconnectError(cmdErr)) {
+        onConnectionLost?.(cmdErr);
+        return;
+      }
       await sock
         .sendMessage(chatId, { text: `Command error (${matchedPrefix}${command.name}): ${errText}` }, { quoted: msg })
-        .catch(() => {});
+        .catch((replyErr) => {
+          if (isTransportDisconnectError(replyErr)) {
+            onConnectionLost?.(replyErr);
+          }
+        });
     }
   } catch (err) {
     logger.error('messageHandler', `Unhandled command error: ${(err as Error).message}`);
+    if (isTransportDisconnectError(err)) {
+      onConnectionLost?.(err);
+    }
   }
 }
 

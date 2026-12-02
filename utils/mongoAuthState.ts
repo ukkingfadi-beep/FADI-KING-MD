@@ -92,6 +92,28 @@ let warnedMemoryFallback = false;
 let indexedDbRef: object | null = null;
 let testCollectionOverride: Collection<MongoAuthDoc> | null = null;
 
+const dirtyFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const MONGO_OP_TIMEOUT_MS = 6_000;
+const MONGO_HYDRATE_TIMEOUT_MS = 8_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function trackPendingOp<T>(promise: Promise<T>): Promise<T> {
   pendingAuthOps.add(promise);
   return promise.finally(() => {
@@ -170,22 +192,56 @@ async function getMongoAuthCollection(): Promise<Collection<MongoAuthDoc> | null
 
   let db = getMongoDb();
   if (!db && resolveMongoUri()) {
-    db = await ensureMongoConnection({ silentOnFailure: true });
+    db = await withTimeout(
+      ensureMongoConnection({ silentOnFailure: true }),
+      MONGO_OP_TIMEOUT_MS,
+      'MongoDB auth connect'
+    ).catch(() => null);
   }
   if (!db) return null;
 
   const col = db.collection<MongoAuthDoc>(resolveAuthCollectionName());
   if (indexedDbRef !== db) {
     indexedDbRef = db;
-    await Promise.all([
-      col.createIndex({ sessionId: 1, keyName: 1 }, { unique: true }),
-      col.createIndex({ keyName: 1 }),
-    ]).catch((err) => {
+    await withTimeout(
+      Promise.all([
+        col.createIndex({ sessionId: 1, keyName: 1 }, { unique: true }),
+        col.createIndex({ keyName: 1 }),
+      ]),
+      MONGO_OP_TIMEOUT_MS,
+      'MongoDB auth index creation'
+    ).catch((err) => {
       indexedDbRef = null;
       logger.warn('database', `Failed to ensure MongoDB auth indexes: ${(err as Error).message}`);
     });
   }
   return col;
+}
+
+function scheduleDirtyAuthFlush(sessionId: string): void {
+  if (dirtyFlushTimers.has(sessionId)) return;
+  const timer = setTimeout(() => {
+    dirtyFlushTimers.delete(sessionId);
+    void (async () => {
+      const col = await getMongoAuthCollection().catch(() => null);
+      if (!col) {
+        if ((dirtyAuthKeys.get(sessionId)?.size || 0) > 0) {
+          scheduleDirtyAuthFlush(sessionId);
+        }
+        return;
+      }
+      await withSessionLock(sessionId, async () => {
+        await flushDirtyKeysForSession(sessionId, col).catch((err) => {
+          logger.warn('database', `Deferred auth flush retry failed for ${sessionId}: ${(err as Error).message}`);
+          if ((dirtyAuthKeys.get(sessionId)?.size || 0) > 0) {
+            scheduleDirtyAuthFlush(sessionId);
+          }
+        });
+      }).catch(() => {});
+    })();
+  }, 10_000);
+  if (typeof timer.unref === 'function') timer.unref();
+  dirtyFlushTimers.set(sessionId, timer);
 }
 
 async function flushDirtyKeysForSession(
@@ -228,7 +284,11 @@ async function flushDirtyKeysForSession(
   }
 
   if (ops.length > 0) {
-    await col.bulkWrite(ops, { ordered: false });
+    await withTimeout(
+      col.bulkWrite(ops, { ordered: false }),
+      MONGO_OP_TIMEOUT_MS,
+      `MongoDB dirty auth bulkWrite (${sessionId})`
+    );
   }
   dirtyAuthKeys.delete(sessionId);
 }
@@ -289,31 +349,46 @@ async function hydrateSingleSessionLocked(
   const cache = getOrCreateSessionCache(cleanId);
 
   if (col) {
-    await flushDirtyKeysForSession(cleanId, col).catch((err) => {
-      logger.warn('database', `Pending MongoDB auth flush failed for ${cleanId}: ${(err as Error).message}`);
-    });
+    try {
+      await flushDirtyKeysForSession(cleanId, col).catch((err) => {
+        logger.warn('database', `Pending MongoDB auth flush failed for ${cleanId}: ${(err as Error).message}`);
+      });
 
-    const docs = await col.find({ sessionId: cleanId }).toArray();
-    for (const doc of docs) {
-      if (!doc?.keyName || typeof doc.valueJson !== 'string') continue;
-      cache.set(doc.keyName, doc.valueJson);
-      if (doc.keyName === 'creds') {
-        updateCredsMetaFromSerialized(cleanId, doc.valueJson);
-      }
-    }
-
-    if (!cache.has('creds')) {
-      const legacyList = await readLegacyAuthBackupsFromDb();
-      const match = legacyList.find((entry) => entry.sessionId === cleanId);
-      if (match) {
-        const imported = await importLegacyFilesToMongo(cleanId, match.files, col);
-        if (imported) {
-          logger.info('database', `Migrated legacy backup for session "${cleanId}" into MongoDB.`);
+      const docs = await withTimeout(
+        col.find({ sessionId: cleanId }).toArray(),
+        MONGO_HYDRATE_TIMEOUT_MS,
+        `MongoDB auth hydrate (${cleanId})`
+      );
+      for (const doc of docs) {
+        if (!doc?.keyName || typeof doc.valueJson !== 'string') continue;
+        cache.set(doc.keyName, doc.valueJson);
+        if (doc.keyName === 'creds') {
+          updateCredsMetaFromSerialized(cleanId, doc.valueJson);
         }
       }
-    }
 
-    sessionHydratedFromMongo.add(cleanId);
+      if (!cache.has('creds')) {
+        const legacyList = await withTimeout(
+          readLegacyAuthBackupsFromDb(),
+          MONGO_OP_TIMEOUT_MS,
+          `Legacy auth backup read (${cleanId})`
+        ).catch(() => []);
+        const match = legacyList.find((entry) => entry.sessionId === cleanId);
+        if (match) {
+          const imported = await importLegacyFilesToMongo(cleanId, match.files, col);
+          if (imported) {
+            logger.info('database', `Migrated legacy backup for session "${cleanId}" into MongoDB.`);
+          }
+        }
+      }
+
+      sessionHydratedFromMongo.add(cleanId);
+    } catch (err) {
+      logger.warn(
+        'database',
+        `MongoDB session hydrate timed out/failed for "${cleanId}" (${(err as Error).message}); continuing with cached keys.`
+      );
+    }
   } else if (!resolveMongoUri() && !warnedMemoryFallback) {
     warnedMemoryFallback = true;
     logger.warn(
@@ -592,30 +667,36 @@ export async function useMongoAuthState(sessionId: string): Promise<{
       currentCache.set('creds', serialized);
       updateCredsMetaFromSerialized(cleanId, serialized);
 
-      const liveCol = await getMongoAuthCollection();
+      const liveCol = await getMongoAuthCollection().catch(() => null);
       if (liveCol) {
         const _id = buildDocId(cleanId, 'creds');
         try {
-          await liveCol.updateOne(
-            { _id },
-            {
-              $set: {
-                _id,
-                sessionId: cleanId,
-                keyName: 'creds',
-                valueJson: serialized,
-                updatedAt: new Date(),
+          await withTimeout(
+            liveCol.updateOne(
+              { _id },
+              {
+                $set: {
+                  _id,
+                  sessionId: cleanId,
+                  keyName: 'creds',
+                  valueJson: serialized,
+                  updatedAt: new Date(),
+                },
               },
-            },
-            { upsert: true }
+              { upsert: true }
+            ),
+            MONGO_OP_TIMEOUT_MS,
+            `MongoDB creds save (${cleanId})`
           );
           clearDirtyKey(cleanId, 'creds');
         } catch (err) {
           markDirtyKey(cleanId, 'creds');
+          scheduleDirtyAuthFlush(cleanId);
           logger.warn('database', `MongoDB creds save deferred for ${cleanId}: ${(err as Error).message}`);
         }
       } else {
         markDirtyKey(cleanId, 'creds');
+        scheduleDirtyAuthFlush(cleanId);
       }
     });
   };
@@ -630,11 +711,11 @@ export async function useMongoAuthState(sessionId: string): Promise<{
 
       let currentCache = getOrCreateSessionCache(cleanId);
       if (!sessionHydratedFromMongo.has(cleanId)) {
-        const liveCol = await getMongoAuthCollection();
+        const liveCol = await getMongoAuthCollection().catch(() => null);
         if (liveCol) {
           currentCache = await withSessionLock(cleanId, () =>
             hydrateSingleSessionLocked(cleanId, liveCol)
-          );
+          ).catch(() => currentCache);
         }
       }
 
@@ -664,7 +745,7 @@ export async function useMongoAuthState(sessionId: string): Promise<{
         }
 
         const currentCache = getOrCreateSessionCache(cleanId);
-        const liveCol = await getMongoAuthCollection();
+        const liveCol = await getMongoAuthCollection().catch(() => null);
         const ops: AnyBulkWriteOperation<MongoAuthDoc>[] = [];
         const mutatedKeys: Array<{ keyName: string; present: boolean }> = [];
         const now = new Date();
@@ -716,7 +797,11 @@ export async function useMongoAuthState(sessionId: string): Promise<{
         if (liveCol) {
           try {
             if (ops.length > 0) {
-              await liveCol.bulkWrite(ops, { ordered: false });
+              await withTimeout(
+                liveCol.bulkWrite(ops, { ordered: false }),
+                MONGO_OP_TIMEOUT_MS,
+                `MongoDB key batch save (${cleanId})`
+              );
             }
             for (const item of mutatedKeys) {
               clearDirtyKey(cleanId, item.keyName);
@@ -725,12 +810,14 @@ export async function useMongoAuthState(sessionId: string): Promise<{
             for (const item of mutatedKeys) {
               markDirtyKey(cleanId, item.keyName);
             }
+            scheduleDirtyAuthFlush(cleanId);
             logger.warn('database', `MongoDB key batch save deferred for ${cleanId}: ${(err as Error).message}`);
           }
         } else {
           for (const item of mutatedKeys) {
             markDirtyKey(cleanId, item.keyName);
           }
+          scheduleDirtyAuthFlush(cleanId);
         }
       });
     },

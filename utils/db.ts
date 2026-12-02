@@ -136,6 +136,10 @@ async function connectMongoWithFallback(mongoUri: string): Promise<MongoClient> 
     maxPoolSize: 10,
     serverSelectionTimeoutMS: 8_000,
     connectTimeoutMS: 8_000,
+    socketTimeoutMS: 12_000,
+    maxIdleTimeMS: 45_000,
+    heartbeatFrequencyMS: 10_000,
+    waitQueueTimeoutMS: 8_000,
     family: 4 as const,
     autoSelectFamily: false,
   };
@@ -441,6 +445,14 @@ async function tryConnectAndHydrateMongo(
     mongoReady = true;
     dbInitialized = true;
     dirtyRemoteKeys.clear();
+    client.on('topologyClosed', () => {
+      if (mongoClient === client) {
+        mongoReady = false;
+        mongoDb = null;
+        mongoCollection = null;
+        scheduleMongoReconnect(mongoUri);
+      }
+    });
     notifyHydrationHooks();
     logger.info(
       'database',

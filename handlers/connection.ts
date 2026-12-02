@@ -125,24 +125,194 @@ interface MainBotState {
   lastError: string | null;
   reconnectAttempts: number;
   startedAt: number;
+  connectingSince: number;
 }
+
+type InternalWsClient = {
+  isOpen?: boolean;
+  isClosed?: boolean;
+  isClosing?: boolean;
+  isConnecting?: boolean;
+  socket?: {
+    readyState?: number;
+    terminate?: () => void;
+    ping?: () => void;
+  } | null;
+  on?: (ev: string, fn: (...args: unknown[]) => void) => void;
+};
 
 const silentPino = pino({ level: 'silent' });
 let mainSock: WASocket | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let mainBotGeneration = 0;
 const vipSubSockets = new Map<string, { sock: WASocket; info: ActiveSessionInfo }>();
 const vipReconnectTimers = new Map<string, NodeJS.Timeout>();
+const subSessionGenerations = new Map<string, number>();
+const subConnectingSince = new Map<string, number>();
+const lastSocketRxAt = new WeakMap<WASocket, number>();
+const socketConnectedAt = new WeakMap<WASocket, number>();
+const activeProbes = new WeakMap<WASocket, Promise<boolean>>();
 const messageCache = new Map<string, WAMessage>();
 const messageByIdCache = new Map<string, WAMessage>();
 const pendingFreshPairs = new Set<string>();
 
-function isSocketWsDead(sock: WASocket | null | undefined): boolean {
+export function isSocketWsDead(
+  sock: WASocket | null | undefined,
+  options?: { allowConnecting?: boolean }
+): boolean {
   if (!sock) return true;
-  const ws = (sock as unknown as { ws?: { isClosed?: boolean; isClosing?: boolean; readyState?: number } }).ws;
+  const ws = (sock as unknown as { ws?: InternalWsClient }).ws;
   if (!ws) return false;
   if (ws.isClosed || ws.isClosing) return true;
-  if (typeof ws.readyState === 'number' && ws.readyState > 1) return true;
+  const rawReadyState = ws.socket?.readyState;
+  if (typeof rawReadyState === 'number' && rawReadyState > 1) return true;
+  if (ws.isOpen === false && !(options?.allowConnecting && ws.isConnecting)) return true;
   return false;
+}
+
+function trackSocketActivity(sock: WASocket): void {
+  const now = Date.now();
+  lastSocketRxAt.set(sock, now);
+  const ws = (sock as unknown as { ws?: InternalWsClient }).ws;
+  if (!ws || typeof ws.on !== 'function') return;
+  const bump = () => {
+    lastSocketRxAt.set(sock, Date.now());
+  };
+  ws.on('frame', bump);
+  ws.on('message', bump);
+  ws.on('pong', bump);
+}
+
+export function forceCloseSocket(
+  sock: WASocket | null | undefined,
+  reason?: Error
+): void {
+  if (!sock) return;
+  const ws = (sock as unknown as { ws?: InternalWsClient }).ws;
+  const rawSocket = ws?.socket;
+  const alreadyDeadOrClosing = Boolean(
+    ws?.isClosed || ws?.isClosing || (typeof rawSocket?.readyState === 'number' && rawSocket.readyState >= 2)
+  );
+  try {
+    sock.end(reason);
+  } catch {
+    // Ignore socket end error
+  }
+  if (rawSocket && typeof rawSocket.terminate === 'function') {
+    if (alreadyDeadOrClosing) {
+      try {
+        rawSocket.terminate();
+      } catch {
+        // Ignore raw terminate error
+      }
+    } else {
+      const killTimer = setTimeout(() => {
+        try {
+          if (rawSocket.readyState !== 3) {
+            rawSocket.terminate?.();
+          }
+        } catch {
+          // Ignore raw terminate error
+        }
+      }, 1200);
+      killTimer.unref?.();
+    }
+  }
+}
+
+export async function probeSocketAlive(
+  sock: WASocket | null | undefined,
+  timeoutMs = 8000
+): Promise<boolean> {
+  if (!sock || isSocketWsDead(sock)) return false;
+  const existing = activeProbes.get(sock);
+  if (existing) return existing;
+
+  const probePromise = (async () => {
+    const queryFn = (sock as unknown as { query?: (node: BinaryNode, t?: number) => Promise<unknown> }).query;
+    if (typeof queryFn !== 'function') {
+      return !isSocketWsDead(sock);
+    }
+    const genTag = (sock as unknown as { generateMessageTag?: () => string }).generateMessageTag;
+    const ws = (sock as unknown as { ws?: InternalWsClient }).ws;
+    try {
+      ws?.socket?.ping?.();
+    } catch {
+      // Non-fatal if raw ping unsupported
+    }
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        queryFn({
+          tag: 'iq',
+          attrs: {
+            id: typeof genTag === 'function' ? genTag() : `probe-${Date.now()}`,
+            to: 's.whatsapp.net',
+            type: 'get',
+            xmlns: 'w:p',
+          },
+          content: [{ tag: 'ping', attrs: {} }],
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('Keepalive ping probe timed out')), timeoutMs);
+        }),
+      ]);
+      lastSocketRxAt.set(sock, Date.now());
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  })().finally(() => {
+    activeProbes.delete(sock);
+  });
+
+  activeProbes.set(sock, probePromise);
+  return probePromise;
+}
+
+function triggerSocketHealthRecovery(sock: WASocket, sessionKey: string, reason: string): void {
+  if (sessionKey === 'main') {
+    if (mainSock !== sock) return;
+    logger.warn('watchdog', `Main socket transport stalled (${reason}). Recycling connection...`);
+    mainBotGeneration += 1;
+    mainSock = null;
+    botState.status = 'disconnected';
+    botState.connectedUser = null;
+    forceCloseSocket(sock, new Boom(reason, { statusCode: DisconnectReason.connectionLost }));
+    if (hasSavedSessionAuth('main') && !reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void startMainBot();
+      }, 1500);
+    }
+    return;
+  }
+
+  const active = vipSubSockets.get(sessionKey);
+  if (!active || active.sock !== sock) return;
+  logger.warn('watchdog', `Session ${sessionKey} transport stalled (${reason}). Recycling connection...`);
+  const nextGen = (subSessionGenerations.get(sessionKey) || 0) + 1;
+  subSessionGenerations.set(sessionKey, nextGen);
+  active.info.status = 'disconnected';
+  vipSubSockets.delete(sessionKey);
+  forceCloseSocket(sock, new Boom(reason, { statusCode: DisconnectReason.connectionLost }));
+  if (hasSavedSessionAuth(sessionKey) && !vipReconnectTimers.has(sessionKey)) {
+    const cleanPhone = active.info.phone || sessionKey.replace(/^vip_/, '');
+    const timer = setTimeout(() => {
+      vipReconnectTimers.delete(sessionKey);
+      void connectSubSession({
+        sessionId: sessionKey,
+        cleanPhone,
+        reconnectAttempt: 1,
+        existingInfo: active.info,
+        requestPairingCode: false,
+      });
+    }, 1500);
+    vipReconnectTimers.set(sessionKey, timer);
+  }
 }
 
 function createBoundedCacheStore(maxEntries = 3000, ttlMs = 10 * 60_000): CacheStore {
@@ -273,6 +443,7 @@ const botState: MainBotState = {
   lastError: null,
   reconnectAttempts: 0,
   startedAt: Date.now(),
+  connectingSince: 0,
 };
 
 function formatPairingCode(raw: string): string {
@@ -599,7 +770,7 @@ function handleSessionOpenActions(params: {
   if (cfg.sendConnectSelfMessage && targetJid) {
     const now = Date.now();
     const prevAt = lastConnectNoticeAt.get(sessionKey) || 0;
-    if (effectiveFreshPair || now - prevAt > 5 * 60_000) {
+    if (effectiveFreshPair || now - prevAt > 30 * 60_000) {
       lastConnectNoticeAt.set(sessionKey, now);
       const t = setTimeout(() => {
         void sock
@@ -1054,13 +1225,25 @@ async function processSocketUpsertMessages(
       void recordSocketMessageToLiveStore(sock, sessionKey, msg);
       const unwrappedAudio = msg.message ? unwrapMessage(msg.message) : null;
       const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
+      const connAt = socketConnectedAt.get(sock) || 0;
+      const isRecentNonProtocolAppend =
+        type === 'append' &&
+        !isPdoRecovery &&
+        !msg.message?.protocolMessage &&
+        Date.now() - msgTsMs <= 25_000 &&
+        (connAt === 0 || msgTsMs >= connAt - 15_000);
       const isRecentFromMeVoiceNote =
         type === 'append' &&
         Boolean(msg.key?.fromMe) &&
         Boolean(unwrappedAudio?.audioMessage) &&
         Date.now() - msgTsMs <= 30_000;
-      if ((type === 'notify' && !isPdoRecovery) || isRecentFromMeVoiceNote) {
-        void handleIncomingMessage(sock, msg, getCachedMessage);
+      if ((type === 'notify' && !isPdoRecovery) || isRecentNonProtocolAppend || isRecentFromMeVoiceNote) {
+        void handleIncomingMessage(sock, msg, getCachedMessage, {
+          sessionKey,
+          onConnectionLost: () => {
+            triggerSocketHealthRecovery(sock, sessionKey, 'Outbound message send failed');
+          },
+        });
       }
     } catch (err) {
       logger.warn('crashGuard', `Isolated message upsert error: ${(err as Error).message}`);
@@ -1116,7 +1299,12 @@ function processSocketMessageUpdates(
           if (upd.update.message.editedMessage) {
             void enforceGroupEditGuards(sock, synthetic);
           } else {
-            void handleIncomingMessage(sock, synthetic, getCachedMessage);
+            void handleIncomingMessage(sock, synthetic, getCachedMessage, {
+              sessionKey,
+              onConnectionLost: () => {
+                triggerSocketHealthRecovery(sock, sessionKey, 'Outbound update reply failed');
+              },
+            });
           }
         }
       }
@@ -1214,18 +1402,17 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     reconnectTimer = null;
   }
 
+  const myGen = ++mainBotGeneration;
   if (mainSock) {
-    try {
-      mainSock.end(undefined);
-    } catch {
-      // Ignore cleanup error
-    }
+    const prevSock = mainSock;
     mainSock = null;
+    forceCloseSocket(prevSock);
   }
 
   const cfg = loadConfig();
 
   botState.status = 'connecting';
+  botState.connectingSince = Date.now();
   botState.lastError = null;
   botState.qrDataUrl = null;
   botState.pairingCode = null;
@@ -1244,10 +1431,15 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       getFastWaVersion(),
     ]);
 
+    if (myGen !== mainBotGeneration) {
+      return;
+    }
+
     if (options?.pairingPhone && state.creds.registered) {
       botState.lastError =
         'Primary Bot already has an active saved session. Disconnect & Clear Session in Admin Panel → Logs & Health first, or use Multi-Device Session.';
       botState.status = mainSock ? 'connected' : 'idle';
+      botState.connectingSince = 0;
       return;
     }
 
@@ -1279,10 +1471,17 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       cachedGroupMetadata: getGroupMetadataFromCacheOnly,
     });
 
+    if (myGen !== mainBotGeneration) {
+      forceCloseSocket(sock);
+      return;
+    }
+
     mainSock = sock;
+    trackSocketActivity(sock);
     registerSocketPlaceholderCache(sock, sharedPlaceholderResendCache);
     attachUnavailableStanzaInterceptor(sock);
     sock.ev.on('creds.update', async (update) => {
+      if (myGen !== mainBotGeneration || (mainSock && mainSock !== sock)) return;
       if (update && typeof update === 'object') {
         Object.assign(state.creds, update);
       }
@@ -1297,10 +1496,16 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         clearTimeout(mainFallbackTimer);
         mainFallbackTimer = null;
       }
-      if (mainPairingTriggered || !options?.pairingPhone || mainSock !== sock || sock.authState.creds.registered) {
+      if (
+        mainPairingTriggered ||
+        !options?.pairingPhone ||
+        myGen !== mainBotGeneration ||
+        mainSock !== sock ||
+        sock.authState.creds.registered
+      ) {
         return;
       }
-      if (isSocketWsDead(sock)) {
+      if (isSocketWsDead(sock, { allowConnecting: true })) {
         return;
       }
       mainPairingTriggered = true;
@@ -1340,6 +1545,9 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     }
 
     sock.ev.on('connection.update', async (update) => {
+      if (myGen !== mainBotGeneration || (mainSock && mainSock !== sock)) {
+        return;
+      }
       const { connection, lastDisconnect, qr } = update;
 
       if (qr && options?.pairingPhone && !mainPairingTriggered) {
@@ -1356,6 +1564,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
             color: { dark: '#0B0718', light: '#FFFFFF' },
           });
           botState.status = 'qr_ready';
+          botState.connectingSince = 0;
           logger.info('connection', 'New WhatsApp QR code generated.');
         } catch (err) {
           logger.error('connection', `QR render failed: ${(err as Error).message}`);
@@ -1364,7 +1573,11 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
 
       if (connection === 'open') {
         if (mainFallbackTimer) clearTimeout(mainFallbackTimer);
+        const nowOpen = Date.now();
+        socketConnectedAt.set(sock, nowOpen);
+        lastSocketRxAt.set(sock, nowOpen);
         botState.status = 'connected';
+        botState.connectingSince = 0;
         botState.qrDataUrl = null;
         botState.pairingCode = null;
         botState.reconnectAttempts = 0;
@@ -1388,15 +1601,18 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
 
       if (connection === 'close') {
         if (mainFallbackTimer) clearTimeout(mainFallbackTimer);
+        if (mainSock !== sock || myGen !== mainBotGeneration) {
+          return;
+        }
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const reasonText = (lastDisconnect?.error as Error | undefined)?.message || 'Connection closed';
         if (statusCode === 405) {
           invalidateWaVersionCache();
         }
         botState.connectedUser = null;
-        if (mainSock === sock) {
-          mainSock = null;
-        }
+        botState.connectingSince = 0;
+        mainSock = null;
+        forceCloseSocket(sock);
 
         if (isTerminalDisconnect(statusCode)) {
           pendingFreshPairs.delete('main');
@@ -1419,10 +1635,13 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         // CRITICAL: On 515 restartRequired (immediately after pairing code/QR scan), reconnect instantly!
         if (statusCode === DisconnectReason.restartRequired) {
           botState.status = 'connecting';
+          botState.connectingSince = Date.now();
           botState.pairingCode = null;
           botState.lastError = null;
           logger.info('connection', 'WhatsApp pairing verified (515). Completing fast socket handshake...');
+          if (reconnectTimer) clearTimeout(reconnectTimer);
           reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
             void saveCreds()
               .catch(() => {})
               .finally(() => {
@@ -1453,7 +1672,9 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
             `Disconnected (${reasonText}). 24/7 safe auto-reconnect attempt ${botState.reconnectAttempts} in ${Math.round(delayMs / 1000)}s...`
           );
 
+          if (reconnectTimer) clearTimeout(reconnectTimer);
           reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
             void startMainBot();
           }, delayMs);
         }
@@ -1461,14 +1682,19 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     });
 
     sock.ev.on('messages.upsert', ({ messages, type, requestId }) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
+      lastSocketRxAt.set(sock, Date.now());
       void processSocketUpsertMessages(sock, messages, type, 'main', requestId);
     });
 
     sock.ev.on('messages.update', (updates) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
+      lastSocketRxAt.set(sock, Date.now());
       processSocketMessageUpdates(sock, updates, 'main');
     });
 
     sock.ev.on('messaging-history.set', ({ chats, messages }) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       for (const c of chats || []) {
         if (c.id && c.id !== 'status@broadcast') {
           upsertSessionChatMeta(
@@ -1505,6 +1731,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     });
 
     sock.ev.on('chats.upsert', (chats) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       for (const c of chats) {
         if (c.id && c.id !== 'status@broadcast') {
           upsertSessionChatMeta(
@@ -1518,6 +1745,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     });
 
     sock.ev.on('chats.update', (updates) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       for (const c of updates) {
         if (c.id && c.id !== 'status@broadcast') {
           upsertSessionChatMeta(
@@ -1531,32 +1759,39 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
     });
 
     sock.ev.on('group-participants.update', async (update) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       await handleGroupParticipantsUpdate(sock, update);
     });
 
     sock.ev.on('groups.update', (updates) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       for (const g of updates) {
         if (g.id) invalidateGroupMetadataCache(g.id);
       }
     });
 
     sock.ev.on('contacts.upsert', (contacts) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       for (const c of contacts) {
         rememberUserName(c.id, c.notify || c.name || c.verifiedName);
       }
     });
 
     sock.ev.on('contacts.update', (contacts) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       for (const c of contacts) {
         rememberUserName(c.id, c.notify || c.name || c.verifiedName);
       }
     });
 
     sock.ev.on('call', (calls) => {
+      if (myGen !== mainBotGeneration || mainSock !== sock) return;
       void handleIncomingCalls(sock, calls);
     });
   } catch (err) {
+    if (myGen !== mainBotGeneration) return;
     botState.status = 'disconnected';
+    botState.connectingSince = 0;
     botState.lastError = (err as Error).message;
     logger.error('connection', `Bot startup failure: ${(err as Error).message}`);
   }
@@ -1568,20 +1803,22 @@ export async function restartMainBot(): Promise<void> {
 }
 
 export async function disconnectMainBot(clearSession = false): Promise<void> {
+  mainBotGeneration += 1;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   if (mainSock) {
+    const prev = mainSock;
+    mainSock = null;
     try {
       if (clearSession) {
-        await mainSock.logout().catch(() => {});
+        await prev.logout().catch(() => {});
       }
-      mainSock.end(undefined);
+      forceCloseSocket(prev);
     } catch {
       // Ignore
     }
-    mainSock = null;
   }
   if (clearSession) {
     await clearSessionAuth('main');
@@ -1591,6 +1828,7 @@ export async function disconnectMainBot(clearSession = false): Promise<void> {
     vipStore.markSessionStatus('main', 'offline');
   }
   botState.status = 'idle';
+  botState.connectingSince = 0;
   botState.qrDataUrl = null;
   botState.pairingCode = null;
   botState.connectedUser = null;
@@ -1607,6 +1845,10 @@ async function connectSubSession(params: {
 }): Promise<{ sock: WASocket; info: ActiveSessionInfo; pairingCodePromise?: Promise<string> }> {
   const { sessionId, cleanPhone, reconnectAttempt = 0 } = params;
 
+  const mySubGen = (subSessionGenerations.get(sessionId) || 0) + 1;
+  subSessionGenerations.set(sessionId, mySubGen);
+  subConnectingSince.set(sessionId, Date.now());
+
   const existingTimer = vipReconnectTimers.get(sessionId);
   if (existingTimer) {
     clearTimeout(existingTimer);
@@ -1615,11 +1857,8 @@ async function connectSubSession(params: {
 
   const existingSocket = vipSubSockets.get(sessionId);
   if (existingSocket) {
-    try {
-      existingSocket.sock.end(undefined);
-    } catch {
-      // Ignore cleanup error
-    }
+    vipSubSockets.delete(sessionId);
+    forceCloseSocket(existingSocket.sock);
   }
 
   const [{ state, saveCreds }, version] = await Promise.all([
@@ -1655,18 +1894,28 @@ async function connectSubSession(params: {
     cachedGroupMetadata: getGroupMetadataFromCacheOnly,
   });
 
-  registerSocketPlaceholderCache(sock, sharedPlaceholderResendCache);
-  attachUnavailableStanzaInterceptor(sock);
-
   const sessionInfo: ActiveSessionInfo = params.existingInfo || {
     sessionId,
     phone: cleanPhone,
     status: 'connecting',
     createdAt: new Date().toISOString(),
   };
+  sessionInfo.status = 'connecting';
+
+  if (subSessionGenerations.get(sessionId) !== mySubGen) {
+    forceCloseSocket(sock);
+    return { sock, info: sessionInfo };
+  }
+
+  trackSocketActivity(sock);
+  registerSocketPlaceholderCache(sock, sharedPlaceholderResendCache);
+  attachUnavailableStanzaInterceptor(sock);
 
   vipSubSockets.set(sessionId, { sock, info: sessionInfo });
   sock.ev.on('creds.update', async (update) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) {
+      return;
+    }
     if (update && typeof update === 'object') {
       Object.assign(state.creds, update);
     }
@@ -1750,9 +1999,16 @@ async function connectSubSession(params: {
   }
 
   sock.ev.on('connection.update', (update) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) {
+      return;
+    }
     const { connection, lastDisconnect } = update;
 
     if (connection === 'open') {
+      const nowOpen = Date.now();
+      socketConnectedAt.set(sock, nowOpen);
+      lastSocketRxAt.set(sock, nowOpen);
+      subConnectingSince.set(sessionId, 0);
       sessionInfo.status = 'connected';
       const jid = sock.user?.id || '';
       const connectedPhone = normalizePhone(jid.split('@')[0].split(':')[0]) || cleanPhone;
@@ -1770,6 +2026,8 @@ async function connectSubSession(params: {
         isFreshPair: Boolean(params.requestPairingCode),
       });
     } else if (connection === 'close') {
+      subConnectingSince.set(sessionId, 0);
+      forceCloseSocket(sock);
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       const reasonText = (lastDisconnect?.error as Error | undefined)?.message || 'Disconnected';
       if (statusCode === 405) {
@@ -1793,8 +2051,12 @@ async function connectSubSession(params: {
       // hang on "Logging in..."!
       if (statusCode === DisconnectReason.restartRequired) {
         sessionInfo.status = 'connecting';
+        subConnectingSince.set(sessionId, Date.now());
         logger.info('pairing', `Pairing verified for +${cleanPhone} (515). Completing fast WhatsApp login...`);
+        const prevTimer = vipReconnectTimers.get(sessionId);
+        if (prevTimer) clearTimeout(prevTimer);
         const timer = setTimeout(() => {
+          vipReconnectTimers.delete(sessionId);
           void saveCreds()
             .catch(() => {})
             .finally(() => {
@@ -1812,6 +2074,7 @@ async function connectSubSession(params: {
       }
 
       vipStore.markSessionStatus(sessionId, 'offline');
+      vipSubSockets.delete(sessionId);
       if (hasSavedSessionAuth(sessionId)) {
         sessionInfo.status = 'connecting';
         const delayMs = Math.min(30_000, 1000 * Math.pow(1.6, Math.min(reconnectAttempt, 6))) + getRandomDelayMs(150, 500);
@@ -1819,7 +2082,10 @@ async function connectSubSession(params: {
           'pairing',
           `Session ${sessionId} closed (${reasonText}). 24/7 safe auto-reconnect (${reconnectAttempt + 1}) in ${Math.round(delayMs / 1000)}s...`
         );
+        const prevTimer = vipReconnectTimers.get(sessionId);
+        if (prevTimer) clearTimeout(prevTimer);
         const timer = setTimeout(() => {
+          vipReconnectTimers.delete(sessionId);
           void connectSubSession({
             sessionId,
             cleanPhone,
@@ -1836,14 +2102,19 @@ async function connectSubSession(params: {
   });
 
   sock.ev.on('messages.upsert', ({ messages, type, requestId }) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
+    lastSocketRxAt.set(sock, Date.now());
     void processSocketUpsertMessages(sock, messages, type, sessionId, requestId);
   });
 
   sock.ev.on('messages.update', (updates) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
+    lastSocketRxAt.set(sock, Date.now());
     processSocketMessageUpdates(sock, updates, sessionId);
   });
 
   sock.ev.on('messaging-history.set', ({ chats, messages }) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     for (const c of chats || []) {
       if (c.id && c.id !== 'status@broadcast') {
         upsertSessionChatMeta(
@@ -1880,6 +2151,7 @@ async function connectSubSession(params: {
   });
 
   sock.ev.on('chats.upsert', (chats) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     for (const c of chats) {
       if (c.id && c.id !== 'status@broadcast') {
         upsertSessionChatMeta(
@@ -1893,6 +2165,7 @@ async function connectSubSession(params: {
   });
 
   sock.ev.on('chats.update', (updates) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     for (const c of updates) {
       if (c.id && c.id !== 'status@broadcast') {
         upsertSessionChatMeta(
@@ -1906,28 +2179,33 @@ async function connectSubSession(params: {
   });
 
   sock.ev.on('group-participants.update', async (update) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     await handleGroupParticipantsUpdate(sock, update);
   });
 
   sock.ev.on('groups.update', (updates) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     for (const g of updates) {
       if (g.id) invalidateGroupMetadataCache(g.id);
     }
   });
 
   sock.ev.on('contacts.upsert', (contacts) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     for (const c of contacts) {
       rememberUserName(c.id, c.notify || c.name || c.verifiedName);
     }
   });
 
   sock.ev.on('contacts.update', (contacts) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     for (const c of contacts) {
       rememberUserName(c.id, c.notify || c.name || c.verifiedName);
     }
   });
 
   sock.ev.on('call', (calls) => {
+    if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) return;
     void handleIncomingCalls(sock, calls);
   });
 
@@ -1951,12 +2229,9 @@ export async function requestVipSubPairingCode(
 
     const existing = vipSubSockets.get(sessionId);
     if (existing) {
-      try {
-        existing.sock.end(undefined);
-      } catch {
-        // Ignore
-      }
+      subSessionGenerations.set(sessionId, (subSessionGenerations.get(sessionId) || 0) + 1);
       vipSubSockets.delete(sessionId);
+      forceCloseSocket(existing.sock);
     }
 
     await clearSessionAuth(sessionId);
@@ -1983,12 +2258,9 @@ export async function requestVipSubPairingCode(
     logger.info('pairing', `Confirmed 8-digit code ready for +${cleanPhone}`);
     return { success: true, code, sessionId };
   } catch (err) {
+    subSessionGenerations.set(sessionId, (subSessionGenerations.get(sessionId) || 0) + 1);
     if (createdSock) {
-      try {
-        createdSock.end(undefined);
-      } catch {
-        // Ignore cleanup error
-      }
+      forceCloseSocket(createdSock);
     }
     vipSubSockets.delete(sessionId);
     pendingFreshPairs.delete(sessionId);
@@ -2577,16 +2849,60 @@ function ensureKeepAliveWatchdog(): void {
     void (async () => {
       try {
         const cfg = loadConfig();
+        const now = Date.now();
         const mainSaved = await hasSavedSessionAuthAsync('main');
 
-        // Detect half-dead WebSocket that didn't fire close event on Railway
-        if (botState.status === 'connected' && isSocketWsDead(mainSock)) {
-          logger.warn('watchdog', 'Main WebSocket became stale/closed while marked connected. Reconnecting...');
+        // 1. Detect half-dead, stuck, or silently wedged Main WebSocket
+        if (botState.status === 'connected') {
+          if (isSocketWsDead(mainSock)) {
+            logger.warn('watchdog', 'Main WebSocket became stale/closed while marked connected. Reconnecting...');
+            const deadSock = mainSock;
+            mainBotGeneration += 1;
+            mainSock = null;
+            botState.status = 'disconnected';
+            botState.connectedUser = null;
+            forceCloseSocket(deadSock);
+            void startMainBot();
+          } else if (mainSock) {
+            const lastRx = lastSocketRxAt.get(mainSock) || socketConnectedAt.get(mainSock) || now;
+            if (now - lastRx > 30_000) {
+              const targetSock = mainSock;
+              const alive = await probeSocketAlive(targetSock, 8000);
+              if (!alive && mainSock === targetSock) {
+                logger.warn(
+                  'watchdog',
+                  'Main socket failed active keepalive ping probe (wedged/half-open TCP). Force-reconnecting...'
+                );
+                mainBotGeneration += 1;
+                mainSock = null;
+                botState.status = 'disconnected';
+                botState.connectedUser = null;
+                forceCloseSocket(
+                  targetSock,
+                  new Boom('Keepalive ping probe failed', { statusCode: DisconnectReason.connectionLost })
+                );
+                void startMainBot();
+              }
+            }
+          }
+        } else if (
+          mainSaved &&
+          botState.status === 'connecting' &&
+          !botState.pairingPhone &&
+          !reconnectTimer &&
+          botState.connectingSince > 0 &&
+          now - botState.connectingSince > 45_000
+        ) {
+          logger.warn('watchdog', 'Main bot stuck in connecting state for >45s. Resetting socket and retrying...');
+          const hungSock = mainSock;
+          mainBotGeneration += 1;
+          mainSock = null;
           botState.status = 'disconnected';
+          botState.connectingSince = 0;
+          forceCloseSocket(hungSock);
           void startMainBot();
         } else if (
           mainSaved &&
-          botState.status !== 'connected' &&
           botState.status !== 'connecting' &&
           botState.status !== 'qr_ready' &&
           botState.status !== 'pairing_ready' &&
@@ -2597,19 +2913,61 @@ function ensureKeepAliveWatchdog(): void {
           void startMainBot();
         }
 
+        // 2. Check all sub-sessions for dead WS, silent half-open freeze, or stuck connecting state
         const savedIds = listSavedSessionIds({ registeredOnly: true });
         const toRestore: string[] = [];
         for (const sessId of savedIds) {
           if (!sessId.startsWith('vip_')) continue;
           const active = vipSubSockets.get(sessId);
           const hasPending = vipReconnectTimers.has(sessId);
-          const subWsDead = Boolean(active && active.info.status === 'connected' && isSocketWsDead(active.sock));
-          if (subWsDead && active) {
+          let subNeedsRecover = false;
+
+          if (active && active.info.status === 'connected') {
+            if (isSocketWsDead(active.sock)) {
+              subNeedsRecover = true;
+            } else {
+              const lastSubRx =
+                lastSocketRxAt.get(active.sock) || socketConnectedAt.get(active.sock) || now;
+              if (now - lastSubRx > 35_000) {
+                const subAlive = await probeSocketAlive(active.sock, 8000);
+                if (!subAlive && vipSubSockets.get(sessId)?.sock === active.sock) {
+                  logger.warn(
+                    'watchdog',
+                    `Session ${sessId} failed active keepalive probe (half-open/wedged). Force-reconnecting...`
+                  );
+                  subNeedsRecover = true;
+                }
+              }
+            }
+            if (subNeedsRecover) {
+              subSessionGenerations.set(sessId, (subSessionGenerations.get(sessId) || 0) + 1);
+              active.info.status = 'disconnected';
+              vipSubSockets.delete(sessId);
+              forceCloseSocket(
+                active.sock,
+                new Boom('Sub-session keepalive probe failed', {
+                  statusCode: DisconnectReason.connectionLost,
+                })
+              );
+            }
+          } else if (
+            active &&
+            active.info.status === 'connecting' &&
+            !hasPending &&
+            (subConnectingSince.get(sessId) || 0) > 0 &&
+            now - (subConnectingSince.get(sessId) || 0) > 45_000
+          ) {
+            subSessionGenerations.set(sessId, (subSessionGenerations.get(sessId) || 0) + 1);
             active.info.status = 'disconnected';
+            subConnectingSince.set(sessId, 0);
+            vipSubSockets.delete(sessId);
+            forceCloseSocket(active.sock);
+            subNeedsRecover = true;
           }
+
           if (
             (!active ||
-              subWsDead ||
+              subNeedsRecover ||
               (active.info.status !== 'connected' &&
                 active.info.status !== 'connecting' &&
                 active.info.status !== 'pairing_ready' &&
@@ -2623,16 +2981,19 @@ function ensureKeepAliveWatchdog(): void {
           await restoreSessionsInBatches(toRestore.slice(0, 20));
         }
 
+        // 3. Refresh Always-Online presence only on verified healthy sockets
         if (cfg.alwaysOnline) {
-          if (mainSock && botState.status === 'connected') {
+          if (mainSock && botState.status === 'connected' && !isSocketWsDead(mainSock)) {
             void mainSock.sendPresenceUpdate('available').catch(() => {});
           }
           let offset = 1;
           for (const entry of vipSubSockets.values()) {
-            if (entry.info.status === 'connected') {
+            if (entry.info.status === 'connected' && !isSocketWsDead(entry.sock)) {
               const target = entry.sock;
               const t = setTimeout(() => {
-                void target.sendPresenceUpdate('available').catch(() => {});
+                if (!isSocketWsDead(target)) {
+                  void target.sendPresenceUpdate('available').catch(() => {});
+                }
               }, offset * 220);
               t.unref?.();
               offset += 1;
@@ -2643,13 +3004,14 @@ function ensureKeepAliveWatchdog(): void {
         watchdogRunning = false;
       }
     })();
-  }, 25_000);
+  }, 20_000);
   if (typeof watchdogTimer.unref === 'function') {
     watchdogTimer.unref();
   }
 }
 
 export function closeAllSocketsGracefully(): void {
+  mainBotGeneration += 1;
   if (watchdogTimer) {
     clearInterval(watchdogTimer);
     watchdogTimer = null;
@@ -2664,19 +3026,13 @@ export function closeAllSocketsGracefully(): void {
   vipReconnectTimers.clear();
 
   if (mainSock) {
-    try {
-      mainSock.end(undefined);
-    } catch {
-      // Ignore
-    }
+    const prev = mainSock;
     mainSock = null;
+    forceCloseSocket(prev);
   }
-  for (const entry of vipSubSockets.values()) {
-    try {
-      entry.sock.end(undefined);
-    } catch {
-      // Ignore
-    }
+  for (const [sid, entry] of vipSubSockets.entries()) {
+    subSessionGenerations.set(sid, (subSessionGenerations.get(sid) || 0) + 1);
+    forceCloseSocket(entry.sock);
   }
   vipSubSockets.clear();
 }
@@ -3557,13 +3913,14 @@ export async function executeSessionAccountAction(
     }
     const existing = vipSubSockets.get(cleanId);
     if (existing) {
+      subSessionGenerations.set(cleanId, (subSessionGenerations.get(cleanId) || 0) + 1);
+      vipSubSockets.delete(cleanId);
       try {
         if (clearSession) await existing.sock.logout().catch(() => {});
-        existing.sock.end(undefined);
+        forceCloseSocket(existing.sock);
       } catch {
         // Ignore socket teardown errors
       }
-      vipSubSockets.delete(cleanId);
     }
     if (clearSession) {
       await clearSessionAuth(cleanId);

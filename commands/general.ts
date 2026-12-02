@@ -396,11 +396,11 @@ export async function resolveMenuImageBuffer(configuredUrl: string): Promise<Buf
       }
     }
   } else if (/^https?:\/\//i.test(url)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    if (typeof timer.unref === 'function') timer.unref();
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
       const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
       if (res.ok) {
         const arr = await res.arrayBuffer();
         if (arr.byteLength > 0 && arr.byteLength <= 15 * 1024 * 1024) {
@@ -409,6 +409,8 @@ export async function resolveMenuImageBuffer(configuredUrl: string): Promise<Buf
       }
     } catch {
       // Fall back to default DP asset
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -516,8 +518,20 @@ export async function resolveNewsletterContext(
   }
 
   if (sock && typeof sock.newsletterMetadata === 'function') {
+    let lookupTimer: NodeJS.Timeout | undefined;
     try {
-      const meta = await sock.newsletterMetadata('invite', code);
+      const meta = (await Promise.race([
+        sock.newsletterMetadata('invite', code),
+        new Promise<null>((resolve) => {
+          lookupTimer = setTimeout(() => resolve(null), 4000);
+        }),
+      ])) as {
+        id?: string;
+        jid?: string;
+        name?: string;
+        subject?: string;
+        thread_metadata?: { name?: { text?: string } };
+      } | null;
       const jid = String(meta?.id || meta?.jid || '').trim();
       const name = String(
         meta?.thread_metadata?.name?.text || meta?.name || meta?.subject || configuredName
@@ -544,6 +558,8 @@ export async function resolveNewsletterContext(
       }
     } catch {
       // Non-fatal if newsletter lookup fails offline or in mock
+    } finally {
+      if (lookupTimer) clearTimeout(lookupTimer);
     }
   }
 
