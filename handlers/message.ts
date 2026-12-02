@@ -183,6 +183,7 @@ const aiBotSentMsgIds = new Set<string>();
 const afkNoticeCooldown = new Map<string, number>();
 const bannedNoticeCooldown = new Map<string, number>();
 const autoReactChatCooldown = new Map<string, number>();
+let lastMissingGeminiWarnAt = 0;
 
 function rememberAiBotSentMsgId(id: string | undefined | null): void {
   if (!id) return;
@@ -607,11 +608,23 @@ export async function handleIncomingMessage(
       const isBotOwnAiEcho =
         (msgId && aiBotSentMsgIds.has(msgId)) ||
         body.startsWith('🤖 *Group AI Auto-Reply') ||
-        body.startsWith('🤖 *DM AI');
+        body.startsWith('🤖 *Group AI:') ||
+        body.startsWith('🤖 *DM AI') ||
+        body.startsWith('Command error (') ||
+        body.startsWith('Access Denied:') ||
+        body.startsWith('Group Admin or Owner');
       const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;
       const shouldReplyWithAi = isGroup
         ? Boolean(groupCfg?.aiEnabled) && !bannedEntry && !isBotOwnAiEcho
         : Boolean(cfg.aiEnabled) && !msg.key.fromMe && !bannedEntry && (cfg.mode !== 'self' || isOwner) && !isBotOwnAiEcho;
+
+      if (shouldReplyWithAi && body.trim().length > 0 && !isGeminiConfigured()) {
+        const now = Date.now();
+        if (now - lastMissingGeminiWarnAt >= 60_000) {
+          lastMissingGeminiWarnAt = now;
+          logger.warn('ai', `AI auto-reply active in ${chatId} but GEMINI_API_KEY is not configured.`);
+        }
+      }
 
       if (shouldReplyWithAi && body.trim().length > 0 && isGeminiConfigured()) {
         try {
@@ -666,6 +679,8 @@ export async function handleIncomingMessage(
             recentContext: priorHistory || undefined,
             imageBuffer,
             imageMimeType,
+            isGroup,
+            isAutoReply: true,
           });
 
           if (cfg.humanDelayEnabled) {
@@ -679,12 +694,34 @@ export async function handleIncomingMessage(
             }
           }
 
-          const sent = await sock.sendMessage(chatId, { text: replyText }, { quoted: msg });
+          const mentionCandidate = isGroup
+            ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
+              senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
+              (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
+            : '';
+          const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
+          const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
+          const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const finalReply =
+            isGroup && mentionHandle
+              ? new RegExp(`@${escapedHandle}\\b`).test(replyText)
+                ? replyText
+                : `@${mentionHandle} ${replyText}`
+              : replyText;
+
+          const sent = await sock.sendMessage(
+            chatId,
+            {
+              text: finalReply,
+              ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+            },
+            { quoted: msg }
+          );
           if (sent?.key?.id) {
             rememberAiBotSentMsgId(sent.key.id);
           }
           if (isGroup) {
-            recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', replyText);
+            recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', finalReply);
           }
           if (cfg.humanDelayEnabled) {
             void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
@@ -877,10 +914,12 @@ export async function handleIncomingMessage(
       text,
       isSimulated: false,
       reply: async (replyText: string) => {
-        await effectiveSock.sendMessage(chatId, { text: replyText }, { quoted: msg });
+        const sent = await effectiveSock.sendMessage(chatId, { text: replyText }, { quoted: msg });
+        if (sent?.key?.id) rememberAiBotSentMsgId(sent.key.id);
       },
       sendText: async (jid: string, messageText: string) => {
-        await effectiveSock.sendMessage(jid, { text: messageText });
+        const sent = await effectiveSock.sendMessage(jid, { text: messageText });
+        if (sent?.key?.id) rememberAiBotSentMsgId(sent.key.id);
       },
       getCachedMessage,
     };
@@ -946,6 +985,9 @@ export async function handleIncomingMessage(
       }
       await sock
         .sendMessage(chatId, { text: `Command error (${matchedPrefix}${command.name}): ${errText}` }, { quoted: msg })
+        .then((sent) => {
+          if (sent?.key?.id) rememberAiBotSentMsgId(sent.key.id);
+        })
         .catch((replyErr) => {
           if (isTransportDisconnectError(replyErr)) {
             onConnectionLost?.(replyErr);

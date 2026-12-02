@@ -43,6 +43,8 @@ export interface AiChatReplyOptions {
   recentContext?: string;
   imageBuffer?: Buffer;
   imageMimeType?: string;
+  isGroup?: boolean;
+  isAutoReply?: boolean;
 }
 
 export async function generateAiChatReply(
@@ -86,8 +88,12 @@ export async function generateAiChatReply(
   }
   parts.push({ text: contextSections.join('\n\n') });
 
+  const conversationalGroupRule = opts.isGroup || opts.isAutoReply
+    ? ' You are replying automatically in a WhatsApp chat: keep a warm, natural conversational tone (usually 1-4 concise sentences unless detailed steps are requested), always acknowledge openly that you are an AI assistant (never pretend to be human), and do not invent @mentions because the chat mention tag is added automatically.'
+    : ' Acknowledge naturally that you are an AI assistant when relevant or asked.';
+
   const systemInstruction =
-    'You are FADI KING AI, a smart, friendly, all-knowledge WhatsApp assistant. Answer EVERY question accurately and clearly—general knowledge, math, science, study/homework, coding, tech, Islamic questions, translations, writing, recipes, advice, and casual chat. Match the user\'s language and script naturally (English, Urdu, or Roman Urdu). Keep replies clear, accurate, and formatted cleanly for WhatsApp (*bold* instead of **bold**).';
+    `You are FADI KING AI, a smart, friendly, conversational AI assistant on WhatsApp.${conversationalGroupRule} Answer every question accurately and helpfully—general knowledge, math, science, study/homework, coding, tech, Islamic questions, translations, writing, recipes, advice, and everyday chat. Match the user's language and script naturally (English, Urdu, or Roman Urdu). Format cleanly for WhatsApp (*bold* instead of **bold**).`;
 
   const callModel = async (model: string) =>
     ai.models.generateContent({
@@ -107,7 +113,7 @@ export async function generateAiChatReply(
   try {
     response = await callModel('gemini-4-hydrogen');
   } catch {
-    response = await callModel('gemini-2.5-flash');
+    response = await callModel('gemini-3.1-flash-lite');
   }
 
   const text = (response.text || '').trim();
@@ -169,7 +175,7 @@ async function runGeminiTextTask(systemInstruction: string, prompt: string): Pro
     });
   } catch {
     response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.1-flash-lite',
       contents: [{ role: 'user', parts: [{ text: cleanPrompt }] }],
       config: { systemInstruction },
     });
@@ -266,17 +272,15 @@ export async function generatePlayfulRoast(targetName: string): Promise<string> 
       model: 'gemini-4-hydrogen',
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       config: {
-        temperature: 1.15,
         systemInstruction:
           'You are a quick-witted WhatsApp group comedian fluent in Roman Urdu and English. Deliver sharp, relatable, clean, non-abusive playful roasts tailored to the assigned angle. Never use slurs, hate speech, profanity, or repeat generic clichés. Output ONLY the roast text without quotes or intro.',
       },
     });
   } catch {
     response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.1-flash-lite',
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       config: {
-        temperature: 1.15,
         systemInstruction:
           'You are a quick-witted WhatsApp group comedian fluent in Roman Urdu and English. Deliver sharp, relatable, clean, non-abusive playful roasts tailored to the assigned angle. Never use slurs, hate speech, profanity, or repeat generic clichés. Output ONLY the roast text without quotes or intro.',
       },

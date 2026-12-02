@@ -3,7 +3,7 @@ import { applyAlwaysOnlinePresenceAcrossSockets } from '../handlers/connection.t
 import { dispatchOpenGcProtectedPost } from '../handlers/group.ts';
 import { anticallStore } from '../utils/anticallStore.ts';
 import { crashGuardStore } from '../utils/crashGuard.ts';
-import { generateAiChatReply } from '../utils/geminiService.ts';
+import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
 import {
   extractBodyText,
   extractContextInfo,
@@ -616,9 +616,13 @@ export const ownerCommands: BotCommand[] = [
             }
           }
           vipStore.updateGroupConfig(ctx.chatId, { aiEnabled: enabled });
+          const missingKeyNote =
+            enabled && !isGeminiConfigured()
+              ? '\n⚠️ _Note: Server GEMINI_API_KEY is not configured yet, so AI replies will stay paused until configured._'
+              : '';
           const msg = enabled
-            ? `🤖 *Group AI Auto-Reply: ON*\nActive *sirf isi group* ke liye! Ab is group mein koi bhi jo bhi sawal puchega, AI automatic har cheez ka jawab dega.\n_(Band karne ke liye \`${ctx.prefix}ai off\` likhein)_`
-            : `🤖 *Group AI Auto-Reply: OFF*\nIs group mein automatic AI replies band kar diye gaye hain.`;
+            ? `🤖 *Group AI Auto-Reply: ON*\nActive *only in this group*! I will reply conversationally as an AI to incoming messages and mention each sender.\n_(Use \`${ctx.prefix}ai off\` to disable)_${missingKeyNote}`
+            : `🤖 *Group AI Auto-Reply: OFF*\nAutomatic AI replies have been disabled for this group.`;
           await ctx.reply(msg);
           return msg;
         }
