@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import {
   BufferJSON,
   initAuthCreds,
@@ -91,10 +92,15 @@ const pendingAuthOps = new Set<Promise<unknown>>();
 let warnedMemoryFallback = false;
 let indexedDbRef: object | null = null;
 let testCollectionOverride: Collection<MongoAuthDoc> | null = null;
+let lastMongoConnectFailAt = 0;
+let runtimeSuperseded = false;
+const RUNTIME_INSTANCE_ID = crypto.randomUUID();
+const RUNTIME_LEASE_DOC_ID = 'system:runtime_lease';
 
 const dirtyFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const MONGO_OP_TIMEOUT_MS = 6_000;
 const MONGO_HYDRATE_TIMEOUT_MS = 8_000;
+const MONGO_FAIL_COOLDOWN_MS = 15_000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -192,11 +198,19 @@ async function getMongoAuthCollection(): Promise<Collection<MongoAuthDoc> | null
 
   let db = getMongoDb();
   if (!db && resolveMongoUri()) {
+    if (Date.now() - lastMongoConnectFailAt < MONGO_FAIL_COOLDOWN_MS) {
+      return null;
+    }
     db = await withTimeout(
       ensureMongoConnection({ silentOnFailure: true }),
       MONGO_OP_TIMEOUT_MS,
       'MongoDB auth connect'
     ).catch(() => null);
+    if (!db) {
+      lastMongoConnectFailAt = Date.now();
+    } else {
+      lastMongoConnectFailAt = 0;
+    }
   }
   if (!db) return null;
 
@@ -216,6 +230,120 @@ async function getMongoAuthCollection(): Promise<Collection<MongoAuthDoc> | null
     });
   }
   return col;
+}
+
+export function getRuntimeInstanceId(): string {
+  return RUNTIME_INSTANCE_ID;
+}
+
+export function isRuntimeSuperseded(): boolean {
+  return runtimeSuperseded;
+}
+
+export async function claimRuntimeDeploymentLease(): Promise<{
+  supersededPrevious: boolean;
+  hasMongoLease: boolean;
+}> {
+  runtimeSuperseded = false;
+  const col = await getMongoAuthCollection().catch(() => null);
+  if (!col) {
+    return { supersededPrevious: false, hasMongoLease: false };
+  }
+
+  let supersededPrevious = false;
+  const nowMs = Date.now();
+  try {
+    const existing = await withTimeout(
+      col.findOne({ _id: RUNTIME_LEASE_DOC_ID }),
+      3000,
+      'MongoDB read runtime lease'
+    );
+    if (existing?.valueJson) {
+      const parsed = JSON.parse(existing.valueJson) as {
+        instanceId?: string;
+        heartbeatAt?: number;
+      };
+      if (
+        parsed?.instanceId &&
+        parsed.instanceId !== RUNTIME_INSTANCE_ID &&
+        typeof parsed.heartbeatAt === 'number' &&
+        nowMs - parsed.heartbeatAt < 25_000
+      ) {
+        supersededPrevious = true;
+      }
+    }
+
+    await withTimeout(
+      col.updateOne(
+        { _id: RUNTIME_LEASE_DOC_ID },
+        {
+          $set: {
+            _id: RUNTIME_LEASE_DOC_ID,
+            sessionId: '__system__',
+            keyName: 'runtime_lease',
+            valueJson: JSON.stringify({
+              instanceId: RUNTIME_INSTANCE_ID,
+              heartbeatAt: nowMs,
+            }),
+            updatedAt: new Date(),
+          },
+        },
+        { upsert: true }
+      ),
+      3000,
+      'MongoDB claim runtime lease'
+    );
+    return { supersededPrevious, hasMongoLease: true };
+  } catch {
+    return { supersededPrevious: false, hasMongoLease: false };
+  }
+}
+
+export async function checkAndRenewRuntimeDeploymentLease(): Promise<boolean> {
+  if (runtimeSuperseded) return false;
+  const col = await getMongoAuthCollection().catch(() => null);
+  if (!col) return true;
+
+  try {
+    const existing = await withTimeout(
+      col.findOne({ _id: RUNTIME_LEASE_DOC_ID }),
+      2500,
+      'MongoDB check runtime lease'
+    );
+    if (existing?.valueJson) {
+      const parsed = JSON.parse(existing.valueJson) as {
+        instanceId?: string;
+      };
+      if (parsed?.instanceId && parsed.instanceId !== RUNTIME_INSTANCE_ID) {
+        runtimeSuperseded = true;
+        return false;
+      }
+    }
+
+    await withTimeout(
+      col.updateOne(
+        { _id: RUNTIME_LEASE_DOC_ID },
+        {
+          $set: {
+            _id: RUNTIME_LEASE_DOC_ID,
+            sessionId: '__system__',
+            keyName: 'runtime_lease',
+            valueJson: JSON.stringify({
+              instanceId: RUNTIME_INSTANCE_ID,
+              heartbeatAt: Date.now(),
+            }),
+            updatedAt: new Date(),
+          },
+        },
+        { upsert: true }
+      ),
+      2500,
+      'MongoDB renew runtime lease'
+    );
+    return true;
+  } catch {
+    return !runtimeSuperseded;
+  }
 }
 
 function scheduleDirtyAuthFlush(sessionId: string): void {

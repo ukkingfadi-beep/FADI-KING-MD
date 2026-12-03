@@ -39,16 +39,20 @@ import {
   sanitizeMessageInPlace,
 } from '../utils/crashGuard.ts';
 import {
+  checkAndRenewRuntimeDeploymentLease,
+  claimRuntimeDeploymentLease,
   clearSessionAuth,
   getSavedSessionMeta,
   hasSavedSessionAuth,
   hasSavedSessionAuthAsync,
   hydrateMongoAuthRegistry,
+  isRuntimeSuperseded,
   listSavedSessionIds,
   readAutoJoinMarkerFromDb,
   useMongoAuthState,
   writeAutoJoinMarkerToDb,
 } from '../utils/mongoAuthState.ts';
+import { dbGetSync, dbSetSync } from '../utils/db.ts';
 import {
   extractBodyText,
   extractChannelTargets,
@@ -68,6 +72,8 @@ import {
   normalizeBareJid,
   rememberUserName,
   resolveSenderInfo,
+  toTimestampMs,
+  toTimestampSeconds,
   unwrapMessage,
 } from '../utils/jidHelper.ts';
 import { logger } from '../utils/logger.ts';
@@ -141,7 +147,88 @@ type InternalWsClient = {
   on?: (ev: string, fn: (...args: unknown[]) => void) => void;
 };
 
-const silentPino = pino({ level: 'silent' });
+const baileysLogCooldown = new Map<string, number>();
+const socketBufferTimeoutHits = new WeakMap<WASocket, { count: number; firstAt: number }>();
+const socketDecryptFailureHits = new WeakMap<WASocket, { count: number; firstAt: number }>();
+
+function createBaileysLogger(sessionKey: string, getSocket: () => WASocket | null) {
+  const stream = {
+    write(chunk: string) {
+      try {
+        const trimmed = chunk.trim();
+        if (!trimmed) return;
+        const parsed = JSON.parse(trimmed) as {
+          level?: number;
+          msg?: string;
+          err?: { message?: string };
+          error?: { message?: string };
+          key?: { remoteJid?: string; id?: string };
+        };
+        const level = Number(parsed.level || 30);
+        const rawMsg = String(parsed.msg || '').trim();
+        const errDetail = String(parsed.err?.message || parsed.error?.message || '').trim();
+        const fullMsg =
+          errDetail && !rawMsg.includes(errDetail) ? (rawMsg ? `${rawMsg}: ${errDetail}` : errDetail) : rawMsg;
+        if (!fullMsg) return;
+
+        const sock = getSocket();
+        const now = Date.now();
+
+        if (/buffer timeout reached/i.test(fullMsg) && sock) {
+          const prev = socketBufferTimeoutHits.get(sock);
+          const withinWindow = Boolean(prev && now - prev.firstAt <= 120_000);
+          const hits = withinWindow && prev ? prev.count + 1 : 1;
+          socketBufferTimeoutHits.set(sock, {
+            count: hits,
+            firstAt: withinWindow && prev ? prev.firstAt : now,
+          });
+          logger.warn('baileys', `[${sessionKey}] ${fullMsg} (hit ${hits}/2)`);
+          if (hits >= 2) {
+            const t = setTimeout(() => {
+              triggerSocketHealthRecovery(sock, sessionKey, 'Repeated Baileys event buffer timeout');
+            }, 200);
+            if (typeof t.unref === 'function') t.unref();
+          }
+          return;
+        }
+
+        if (/failed to decrypt message|bad mac|no session/i.test(fullMsg) && sock) {
+          const prev = socketDecryptFailureHits.get(sock);
+          const withinWindow = Boolean(prev && now - prev.firstAt <= 45_000);
+          const hits = withinWindow && prev ? prev.count + 1 : 1;
+          socketDecryptFailureHits.set(sock, {
+            count: hits,
+            firstAt: withinWindow && prev ? prev.firstAt : now,
+          });
+          if (hits === 1 || hits % 10 === 0) {
+            const jidTag = parsed.key?.remoteJid ? ` (${parsed.key.remoteJid})` : '';
+            logger.warn('baileys', `[${sessionKey}] ${fullMsg}${jidTag} [${hits}x]`);
+          }
+          return;
+        }
+
+        const cooldownKey = `${sessionKey}:${level}:${fullMsg.slice(0, 80)}`;
+        const lastLogged = baileysLogCooldown.get(cooldownKey) || 0;
+        if (now - lastLogged < 15_000) return;
+        baileysLogCooldown.set(cooldownKey, now);
+        if (baileysLogCooldown.size > 300) {
+          const oldest = baileysLogCooldown.keys().next().value;
+          if (oldest) baileysLogCooldown.delete(oldest);
+        }
+
+        if (level >= 50) {
+          logger.error('baileys', `[${sessionKey}] ${fullMsg}`);
+        } else {
+          logger.warn('baileys', `[${sessionKey}] ${fullMsg}`);
+        }
+      } catch {
+        // Ignore unparseable pino output
+      }
+    },
+  };
+  return pino({ level: 'warn' }, stream);
+}
+
 let mainSock: WASocket | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let mainBotGeneration = 0;
@@ -150,8 +237,10 @@ const vipReconnectTimers = new Map<string, NodeJS.Timeout>();
 const subSessionGenerations = new Map<string, number>();
 const subConnectingSince = new Map<string, number>();
 const lastSocketRxAt = new WeakMap<WASocket, number>();
+const lastSocketProbeAt = new WeakMap<WASocket, number>();
 const socketConnectedAt = new WeakMap<WASocket, number>();
 const activeProbes = new WeakMap<WASocket, Promise<boolean>>();
+const bootOverlap440Count = new Map<string, number>();
 const messageCache = new Map<string, WAMessage>();
 const messageByIdCache = new Map<string, WAMessage>();
 const pendingFreshPairs = new Set<string>();
@@ -229,10 +318,11 @@ export async function probeSocketAlive(
   if (existing) return existing;
 
   const probePromise = (async () => {
-    const queryFn = (sock as unknown as { query?: (node: BinaryNode, t?: number) => Promise<unknown> }).query;
-    if (typeof queryFn !== 'function') {
+    const rawQuery = (sock as unknown as { query?: (node: BinaryNode, t?: number) => Promise<unknown> }).query;
+    if (typeof rawQuery !== 'function') {
       return !isSocketWsDead(sock);
     }
+    const queryFn = rawQuery.bind(sock);
     const genTag = (sock as unknown as { generateMessageTag?: () => string }).generateMessageTag;
     const ws = (sock as unknown as { ws?: InternalWsClient }).ws;
     try {
@@ -258,7 +348,9 @@ export async function probeSocketAlive(
           timer = setTimeout(() => reject(new Error('Keepalive ping probe timed out')), timeoutMs);
         }),
       ]);
-      lastSocketRxAt.set(sock, Date.now());
+      const now = Date.now();
+      lastSocketRxAt.set(sock, now);
+      lastSocketProbeAt.set(sock, now);
       return true;
     } catch {
       return false;
@@ -458,11 +550,24 @@ function isTerminalDisconnect(statusCode: number | undefined): boolean {
   return (
     statusCode === DisconnectReason.loggedOut ||
     statusCode === DisconnectReason.badSession ||
-    statusCode === DisconnectReason.connectionReplaced ||
     statusCode === DisconnectReason.multideviceMismatch ||
     statusCode === 401 ||
     statusCode === 403
   );
+}
+
+async function resolveConnectionReplacedDisposition(sessionKey: string): Promise<'superseded' | 'retry_overlap' | 'external_conflict'> {
+  const leaseAlive = await checkAndRenewRuntimeDeploymentLease().catch(() => !isRuntimeSuperseded());
+  if (!leaseAlive || isRuntimeSuperseded()) {
+    return 'superseded';
+  }
+  const withinBootWindow = Date.now() - botState.startedAt < 90_000;
+  const count = (bootOverlap440Count.get(sessionKey) || 0) + 1;
+  if (withinBootWindow && count <= 4) {
+    bootOverlap440Count.set(sessionKey, count);
+    return 'retry_overlap';
+  }
+  return 'external_conflict';
 }
 
 function findBinaryChild(node: BinaryNode | undefined, tag: string): BinaryNode | undefined {
@@ -580,8 +685,28 @@ async function requestVerifiedPairingCode(params: {
   }
 }
 
+const CONNECT_NOTICE_STORE_KEY = 'connect_notice_state';
+const CONNECT_NOTICE_COOLDOWN_MS = 12 * 60 * 60_000;
 const lastConnectNoticeAt = new Map<string, number>();
 const lastCallNoticeAt = new Map<string, number>();
+
+function getLastConnectNoticeAt(sessionKey: string): number {
+  const mem = lastConnectNoticeAt.get(sessionKey);
+  if (typeof mem === 'number' && mem > 0) return mem;
+  const persisted = dbGetSync<Record<string, number>>(CONNECT_NOTICE_STORE_KEY);
+  const stored = persisted && typeof persisted[sessionKey] === 'number' ? persisted[sessionKey] : 0;
+  if (stored > 0) {
+    lastConnectNoticeAt.set(sessionKey, stored);
+  }
+  return stored;
+}
+
+function setLastConnectNoticeAt(sessionKey: string, timestamp: number): void {
+  lastConnectNoticeAt.set(sessionKey, timestamp);
+  const persisted = { ...(dbGetSync<Record<string, number>>(CONNECT_NOTICE_STORE_KEY) || {}) };
+  persisted[sessionKey] = timestamp;
+  dbSetSync(CONNECT_NOTICE_STORE_KEY, persisted);
+}
 
 export async function runAutoJoinForSocket(params: {
   sock: WASocket;
@@ -766,12 +891,12 @@ function handleSessionOpenActions(params: {
     void sock.sendPresenceUpdate('available').catch(() => {});
   }
 
-  // 1. Send connection confirmation message into bot's own IB/DM
+  // 1. Send connection confirmation message into bot's own IB/DM only on fresh pairing or >=12h gap (persisted across restarts)
   if (cfg.sendConnectSelfMessage && targetJid) {
     const now = Date.now();
-    const prevAt = lastConnectNoticeAt.get(sessionKey) || 0;
-    if (effectiveFreshPair || now - prevAt > 30 * 60_000) {
-      lastConnectNoticeAt.set(sessionKey, now);
+    const prevAt = getLastConnectNoticeAt(sessionKey);
+    if (effectiveFreshPair || (prevAt > 0 && now - prevAt > CONNECT_NOTICE_COOLDOWN_MS)) {
+      setLastConnectNoticeAt(sessionKey, now);
       const t = setTimeout(() => {
         void sock
           .sendMessage(targetJid, {
@@ -784,6 +909,8 @@ function handleSessionOpenActions(params: {
           .catch(() => {});
       }, getRandomDelayMs(1800, 2900));
       if (typeof t.unref === 'function') t.unref();
+    } else if (prevAt === 0) {
+      setLastConnectNoticeAt(sessionKey, now);
     }
   }
 
@@ -1064,9 +1191,8 @@ async function recordSocketMessageToLiveStore(
       chatName = lookupKnownUserName(chatId) || undefined;
     }
 
-    const rawTs = Number(msg.messageTimestamp || 0);
-    const timestamp =
-      rawTs > 0 ? (rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs) : Date.now();
+    const rawTsMs = toTimestampMs(msg.messageTimestamp);
+    const timestamp = rawTsMs > 0 ? rawTsMs : Date.now();
 
     recordSessionChatMessage(sessionKey, {
       id: msg.key?.id || `${timestamp}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1186,10 +1312,10 @@ async function processSocketUpsertMessages(
         (msg.key.isViewOnce ||
           msg.messageStubParameters?.some((p: string) => /view_once|absent/i.test(String(p))))
       ) {
-        const tsSec = msg.messageTimestamp ? Number(msg.messageTimestamp) : undefined;
+        const tsSec = toTimestampSeconds(msg.messageTimestamp);
         recordUnavailableViewOnceKey(msg.key, {
           unavailableType: msg.key.isViewOnce ? 'view_once' : 'absent',
-          timestampSec: tsSec && Number.isFinite(tsSec) ? tsSec : undefined,
+          timestampSec: tsSec > 0 ? tsSec : undefined,
         });
         const unavail = getUnavailableViewOnceRecord(msg.key.id);
         if (unavail) {
@@ -1224,19 +1350,20 @@ async function processSocketUpsertMessages(
       );
       void recordSocketMessageToLiveStore(sock, sessionKey, msg);
       const unwrappedAudio = msg.message ? unwrapMessage(msg.message) : null;
-      const msgTsMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
+      const parsedMsgTsMs = toTimestampMs(msg.messageTimestamp);
+      const msgTsMs = parsedMsgTsMs > 0 ? parsedMsgTsMs : Date.now();
       const connAt = socketConnectedAt.get(sock) || 0;
       const isRecentNonProtocolAppend =
         type === 'append' &&
         !isPdoRecovery &&
         !msg.message?.protocolMessage &&
-        Date.now() - msgTsMs <= 25_000 &&
-        (connAt === 0 || msgTsMs >= connAt - 15_000);
+        Date.now() - msgTsMs <= 180_000 &&
+        (connAt === 0 || msgTsMs >= connAt - 180_000);
       const isRecentFromMeVoiceNote =
         type === 'append' &&
         Boolean(msg.key?.fromMe) &&
         Boolean(unwrappedAudio?.audioMessage) &&
-        Date.now() - msgTsMs <= 30_000;
+        Date.now() - msgTsMs <= 60_000;
       if ((type === 'notify' && !isPdoRecovery) || isRecentNonProtocolAppend || isRecentFromMeVoiceNote) {
         void handleIncomingMessage(sock, msg, getCachedMessage, {
           sessionKey,
@@ -1443,21 +1570,24 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       return;
     }
 
+    let currentMainSock: WASocket | null = null;
+    const sockLogger = createBaileysLogger('main', () => currentMainSock);
     const sock = makeWASocket({
       version,
-      logger: silentPino as unknown as Parameters<typeof makeWASocket>[0]['logger'],
+      logger: sockLogger as unknown as Parameters<typeof makeWASocket>[0]['logger'],
       printQRInTerminal: false,
       browser: Browsers.macOS('Chrome'),
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(
           state.keys,
-          silentPino as unknown as Parameters<typeof makeCacheableSignalKeyStore>[1]
+          sockLogger as unknown as Parameters<typeof makeCacheableSignalKeyStore>[1]
         ),
       },
       syncFullHistory: false,
       shouldSyncHistoryMessage: (hist) =>
-        hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+        hist.syncType !== proto.HistorySync.HistorySyncType.FULL &&
+        hist.syncType !== proto.HistorySync.HistorySyncType.INITIAL_STATUS_V3,
       markOnlineOnConnect: true,
       connectTimeoutMs: 30_000,
       defaultQueryTimeoutMs: 30_000,
@@ -1470,6 +1600,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
       getMessage: getBaileysMessage,
       cachedGroupMetadata: getGroupMetadataFromCacheOnly,
     });
+    currentMainSock = sock;
 
     if (myGen !== mainBotGeneration) {
       forceCloseSocket(sock);
@@ -1576,6 +1707,8 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         const nowOpen = Date.now();
         socketConnectedAt.set(sock, nowOpen);
         lastSocketRxAt.set(sock, nowOpen);
+        lastSocketProbeAt.set(sock, nowOpen);
+        bootOverlap440Count.delete('main');
         botState.status = 'connected';
         botState.connectingSince = 0;
         botState.qrDataUrl = null;
@@ -1614,6 +1747,35 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
         mainSock = null;
         forceCloseSocket(sock);
 
+        if (statusCode === DisconnectReason.connectionReplaced) {
+          const disposition = await resolveConnectionReplacedDisposition('main');
+          if (disposition === 'superseded') {
+            logger.info('connection', 'New deployment claimed WhatsApp runtime lease; stepping down old main socket cleanly.');
+            closeAllSocketsGracefully();
+            return;
+          }
+          if (disposition === 'retry_overlap' && hasSavedSessionAuth('main')) {
+            botState.status = 'connecting';
+            botState.connectingSince = Date.now();
+            logger.warn('connection', 'Deploy overlap replaced socket briefly (440). Reclaiming main session in 4s...');
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              void startMainBot();
+            }, 4000);
+            return;
+          }
+          pendingFreshPairs.delete('main');
+          vipStore.markSessionStatus('main', 'logged_out');
+          botState.status = 'logged_out';
+          botState.qrDataUrl = null;
+          botState.pairingCode = null;
+          botState.reconnectAttempts = 0;
+          botState.lastError = 'Session replaced by another device. Auto-reconnect halted cleanly.';
+          logger.security('connection', 'Session replaced by external device (440). Auto-reconnect halted.');
+          return;
+        }
+
         if (isTerminalDisconnect(statusCode)) {
           pendingFreshPairs.delete('main');
           vipStore.markSessionStatus('main', 'logged_out');
@@ -1621,10 +1783,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
           botState.qrDataUrl = null;
           botState.pairingCode = null;
           botState.reconnectAttempts = 0;
-          botState.lastError =
-            statusCode === DisconnectReason.connectionReplaced
-              ? 'Session replaced by another device. Auto-reconnect halted cleanly.'
-              : 'Device unlinked or logged out from WhatsApp. Reset main session and pair again.';
+          botState.lastError = 'Device unlinked or logged out from WhatsApp. Reset main session and pair again.';
           logger.security(
             'connection',
             `Clean unlink/logout detected (code=${String(statusCode ?? 'unknown')}). Auto-reconnect halted.`
@@ -1701,7 +1860,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
             'main',
             normalizeBareJid(c.id),
             c.name || undefined,
-            c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+            toTimestampMs(c.conversationTimestamp) || undefined
           );
         }
       }
@@ -1738,7 +1897,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
             'main',
             normalizeBareJid(c.id),
             c.name || undefined,
-            c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+            toTimestampMs(c.conversationTimestamp) || undefined
           );
         }
       }
@@ -1752,7 +1911,7 @@ export async function startMainBot(options?: { pairingPhone?: string }): Promise
             'main',
             normalizeBareJid(c.id),
             c.name || undefined,
-            c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+            toTimestampMs(c.conversationTimestamp) || undefined
           );
         }
       }
@@ -1866,21 +2025,24 @@ async function connectSubSession(params: {
     getFastWaVersion(),
   ]);
 
+  let currentSubSock: WASocket | null = null;
+  const subSockLogger = createBaileysLogger(sessionId, () => currentSubSock);
   const sock = makeWASocket({
     version,
-    logger: silentPino as unknown as Parameters<typeof makeWASocket>[0]['logger'],
+    logger: subSockLogger as unknown as Parameters<typeof makeWASocket>[0]['logger'],
     printQRInTerminal: false,
     browser: Browsers.macOS('Chrome'),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(
         state.keys,
-        silentPino as unknown as Parameters<typeof makeCacheableSignalKeyStore>[1]
+        subSockLogger as unknown as Parameters<typeof makeCacheableSignalKeyStore>[1]
       ),
     },
     syncFullHistory: false,
     shouldSyncHistoryMessage: (hist) =>
-      hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+      hist.syncType !== proto.HistorySync.HistorySyncType.FULL &&
+      hist.syncType !== proto.HistorySync.HistorySyncType.INITIAL_STATUS_V3,
     markOnlineOnConnect: true,
     connectTimeoutMs: 30_000,
     defaultQueryTimeoutMs: 30_000,
@@ -1893,6 +2055,7 @@ async function connectSubSession(params: {
     getMessage: getBaileysMessage,
     cachedGroupMetadata: getGroupMetadataFromCacheOnly,
   });
+  currentSubSock = sock;
 
   const sessionInfo: ActiveSessionInfo = params.existingInfo || {
     sessionId,
@@ -1998,7 +2161,7 @@ async function connectSubSession(params: {
     });
   }
 
-  sock.ev.on('connection.update', (update) => {
+  sock.ev.on('connection.update', async (update) => {
     if (subSessionGenerations.get(sessionId) !== mySubGen || vipSubSockets.get(sessionId)?.sock !== sock) {
       return;
     }
@@ -2008,6 +2171,8 @@ async function connectSubSession(params: {
       const nowOpen = Date.now();
       socketConnectedAt.set(sock, nowOpen);
       lastSocketRxAt.set(sock, nowOpen);
+      lastSocketProbeAt.set(sock, nowOpen);
+      bootOverlap440Count.delete(sessionId);
       subConnectingSince.set(sessionId, 0);
       sessionInfo.status = 'connected';
       const jid = sock.user?.id || '';
@@ -2032,6 +2197,39 @@ async function connectSubSession(params: {
       const reasonText = (lastDisconnect?.error as Error | undefined)?.message || 'Disconnected';
       if (statusCode === 405) {
         invalidateWaVersionCache();
+      }
+
+      if (statusCode === DisconnectReason.connectionReplaced) {
+        const disposition = await resolveConnectionReplacedDisposition(sessionId);
+        if (disposition === 'superseded') {
+          logger.info('pairing', `New deployment claimed runtime lease; stepping down old ${sessionId} socket cleanly.`);
+          closeAllSocketsGracefully();
+          return;
+        }
+        if (disposition === 'retry_overlap' && hasSavedSessionAuth(sessionId)) {
+          sessionInfo.status = 'connecting';
+          logger.warn('pairing', `Deploy overlap replaced ${sessionId} briefly (440). Reclaiming in 4s...`);
+          const prevTimer = vipReconnectTimers.get(sessionId);
+          if (prevTimer) clearTimeout(prevTimer);
+          const timer = setTimeout(() => {
+            vipReconnectTimers.delete(sessionId);
+            void connectSubSession({
+              sessionId,
+              cleanPhone,
+              reconnectAttempt: 0,
+              existingInfo: sessionInfo,
+              requestPairingCode: false,
+            });
+          }, 4000);
+          vipReconnectTimers.set(sessionId, timer);
+          return;
+        }
+        sessionInfo.status = 'logged_out';
+        vipSubSockets.delete(sessionId);
+        pendingFreshPairs.delete(sessionId);
+        vipStore.markSessionStatus(sessionId, 'logged_out');
+        logger.security('pairing', `Session ${sessionId} replaced externally (code=440).`);
+        return;
       }
 
       if (isTerminalDisconnect(statusCode)) {
@@ -2121,7 +2319,7 @@ async function connectSubSession(params: {
           sessionId,
           normalizeBareJid(c.id),
           c.name || undefined,
-          c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+          toTimestampMs(c.conversationTimestamp) || undefined
         );
       }
     }
@@ -2158,7 +2356,7 @@ async function connectSubSession(params: {
           sessionId,
           normalizeBareJid(c.id),
           c.name || undefined,
-          c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+          toTimestampMs(c.conversationTimestamp) || undefined
         );
       }
     }
@@ -2172,7 +2370,7 @@ async function connectSubSession(params: {
           sessionId,
           normalizeBareJid(c.id),
           c.name || undefined,
-          c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+          toTimestampMs(c.conversationTimestamp) || undefined
         );
       }
     }
@@ -2848,6 +3046,13 @@ function ensureKeepAliveWatchdog(): void {
     watchdogRunning = true;
     void (async () => {
       try {
+        const leaseActive = await checkAndRenewRuntimeDeploymentLease().catch(() => !isRuntimeSuperseded());
+        if (!leaseActive || isRuntimeSuperseded()) {
+          logger.info('watchdog', 'Superseded by newer deployment lease in MongoDB. Stopping old sockets cleanly.');
+          closeAllSocketsGracefully();
+          return;
+        }
+
         const cfg = loadConfig();
         const now = Date.now();
         const mainSaved = await hasSavedSessionAuthAsync('main');
@@ -2865,9 +3070,10 @@ function ensureKeepAliveWatchdog(): void {
             void startMainBot();
           } else if (mainSock) {
             const lastRx = lastSocketRxAt.get(mainSock) || socketConnectedAt.get(mainSock) || now;
-            if (now - lastRx > 30_000) {
+            const lastProbe = lastSocketProbeAt.get(mainSock) || socketConnectedAt.get(mainSock) || now;
+            if (now - lastRx > 25_000 || now - lastProbe > 60_000) {
               const targetSock = mainSock;
-              const alive = await probeSocketAlive(targetSock, 8000);
+              const alive = await probeSocketAlive(targetSock, 7500);
               if (!alive && mainSock === targetSock) {
                 logger.warn(
                   'watchdog',
@@ -2928,8 +3134,10 @@ function ensureKeepAliveWatchdog(): void {
             } else {
               const lastSubRx =
                 lastSocketRxAt.get(active.sock) || socketConnectedAt.get(active.sock) || now;
-              if (now - lastSubRx > 35_000) {
-                const subAlive = await probeSocketAlive(active.sock, 8000);
+              const lastSubProbe =
+                lastSocketProbeAt.get(active.sock) || socketConnectedAt.get(active.sock) || now;
+              if (now - lastSubRx > 25_000 || now - lastSubProbe > 60_000) {
+                const subAlive = await probeSocketAlive(active.sock, 7500);
                 if (!subAlive && vipSubSockets.get(sessId)?.sock === active.sock) {
                   logger.warn(
                     'watchdog',
@@ -3042,13 +3250,25 @@ export function initializeSavedSessionOnBoot(): void {
   void getFastWaVersion();
 
   void (async () => {
-    const { totalSessions, migratedLegacy } = await hydrateMongoAuthRegistry();
+    const [{ totalSessions, migratedLegacy }, lease] = await Promise.all([
+      hydrateMongoAuthRegistry(),
+      claimRuntimeDeploymentLease(),
+    ]);
     logger.info(
       'boot',
       `MongoDB Baileys session store ready (${totalSessions} persisted session(s)${
         migratedLegacy > 0 ? `, ${migratedLegacy} legacy session(s) migrated` : ''
       }).`
     );
+
+    if (lease.supersededPrevious && totalSessions > 0) {
+      logger.info('boot', 'Detected active previous deployment container; waiting 2.2s for clean socket handover...');
+      await new Promise((r) => setTimeout(r, 2200));
+    }
+
+    if (isRuntimeSuperseded()) {
+      return;
+    }
 
     if (await hasSavedSessionAuthAsync('main')) {
       const mainMeta = getSavedSessionMeta('main');

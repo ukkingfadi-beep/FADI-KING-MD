@@ -13,8 +13,47 @@ export { isLidUser };
 import { isValidPhone, normalizePhone } from '../config/bot.config.ts';
 
 const groupMetaCache = new Map<string, { meta: GroupMetadata; expiresAt: number }>();
+const inFlightGroupMeta = new Map<string, Promise<GroupMetadata>>();
 const GROUP_META_TTL_MS = 60_000;
+const GROUP_META_TIMEOUT_MS = 8_000;
 const knownUserNames = new Map<string, string>();
+
+export function toTimestampSeconds(ts: unknown): number {
+  if (typeof ts === 'number') {
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  }
+  if (typeof ts === 'string') {
+    const parsed = Number(ts);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  if (ts && typeof ts === 'object') {
+    const withToNumber = ts as { toNumber?: unknown; low?: unknown; high?: unknown };
+    if (typeof withToNumber.toNumber === 'function') {
+      try {
+        const num = Number((withToNumber.toNumber as () => number)());
+        return Number.isFinite(num) && num > 0 ? num : 0;
+      } catch {
+        return 0;
+      }
+    }
+    if (typeof withToNumber.low === 'number' && Number.isFinite(withToNumber.low)) {
+      const low = withToNumber.low >>> 0;
+      const high =
+        typeof withToNumber.high === 'number' && Number.isFinite(withToNumber.high) && withToNumber.high >= 0
+          ? withToNumber.high
+          : 0;
+      const combined = high > 0 ? high * 4294967296 + low : low;
+      return Number.isFinite(combined) && combined > 0 ? combined : 0;
+    }
+  }
+  return 0;
+}
+
+export function toTimestampMs(ts: unknown): number {
+  const raw = toTimestampSeconds(ts);
+  if (raw <= 0) return 0;
+  return raw < 10_000_000_000 ? raw * 1000 : raw;
+}
 
 export function rememberUserName(jidOrPhone: string | undefined | null, name: string | undefined | null): void {
   const cleanName = (name || '').trim();
@@ -43,19 +82,55 @@ export async function getCachedGroupMetadata(
   if (!forceRefresh && cached && cached.expiresAt > now) {
     return cached.meta;
   }
-  const meta = await sock.groupMetadata(groupId);
-  groupMetaCache.set(groupId, { meta, expiresAt: now + GROUP_META_TTL_MS });
-  if (groupMetaCache.size > 2500) {
-    for (const [key, val] of groupMetaCache.entries()) {
-      if (val.expiresAt <= now) groupMetaCache.delete(key);
-    }
-    while (groupMetaCache.size > 2500) {
-      const oldest = groupMetaCache.keys().next().value;
-      if (!oldest) break;
-      groupMetaCache.delete(oldest);
-    }
+
+  if (!forceRefresh) {
+    const existing = inFlightGroupMeta.get(groupId);
+    if (existing) return existing;
   }
-  return meta;
+
+  let fetchPromise: Promise<GroupMetadata> | undefined;
+  fetchPromise = (async () => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const meta = await Promise.race([
+        sock.groupMetadata(groupId),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`groupMetadata timed out after ${GROUP_META_TIMEOUT_MS}ms`)),
+            GROUP_META_TIMEOUT_MS
+          );
+        }),
+      ]);
+      const updatedAt = Date.now();
+      groupMetaCache.set(groupId, { meta, expiresAt: updatedAt + GROUP_META_TTL_MS });
+      if (groupMetaCache.size > 2500) {
+        for (const [key, val] of groupMetaCache.entries()) {
+          if (val.expiresAt <= updatedAt) groupMetaCache.delete(key);
+        }
+        while (groupMetaCache.size > 2500) {
+          const oldest = groupMetaCache.keys().next().value;
+          if (!oldest) break;
+          groupMetaCache.delete(oldest);
+        }
+      }
+      return meta;
+    } catch (err) {
+      if (cached?.meta) {
+        return cached.meta;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (fetchPromise && inFlightGroupMeta.get(groupId) === fetchPromise) {
+        inFlightGroupMeta.delete(groupId);
+      }
+    }
+  })();
+
+  if (!forceRefresh && fetchPromise) {
+    inFlightGroupMeta.set(groupId, fetchPromise);
+  }
+  return fetchPromise;
 }
 
 export async function getGroupMetadataFromCacheOnly(

@@ -3,6 +3,8 @@ import os from 'os';
 import path from 'path';
 import { loadConfig, saveConfig } from '../config/bot.config.ts';
 import { getBotSnapshot } from '../handlers/connection.ts';
+import { isTransportDisconnectError } from '../handlers/message.ts';
+import { toTimestampMs } from '../utils/jidHelper.ts';
 import { liveStore } from '../utils/liveStore.ts';
 import { addReminder, formatDurationHuman, parseDurationMs } from '../utils/reminderStore.ts';
 import { vipStore } from '../utils/vipStore.ts';
@@ -397,8 +399,7 @@ export async function resolveMenuImageBuffer(configuredUrl: string): Promise<Buf
     }
   } else if (/^https?:\/\//i.test(url)) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    if (typeof timer.unref === 'function') timer.unref();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
       const res = await fetch(url, { signal: controller.signal });
       if (res.ok) {
@@ -670,19 +671,24 @@ export const generalCommands: BotCommand[] = [
                 caption: output,
                 ...(contextInfo ? { contextInfo } : {}),
               },
-              { quoted: ctx.msg ?? undefined }
+              { quoted: ctx.msg ?? undefined, mediaUploadTimeoutMs: 8500 }
             );
             return output;
-          } catch {
-            if (contextInfo) {
+          } catch (err) {
+            if (isTransportDisconnectError(err)) throw err;
+            const isUploadFailure = /upload|media|econnreset|etimedout|socket hang up/i.test(
+              (err as Error)?.message || ''
+            );
+            if (contextInfo && !isUploadFailure) {
               try {
                 await ctx.sock.sendMessage(
                   ctx.chatId,
                   { image: imgBuf, caption: output },
-                  { quoted: ctx.msg ?? undefined }
+                  { quoted: ctx.msg ?? undefined, mediaUploadTimeoutMs: 8500 }
                 );
                 return output;
-              } catch {
+              } catch (err2) {
+                if (isTransportDisconnectError(err2)) throw err2;
                 // Fall back to text reply below
               }
             }
@@ -700,7 +706,8 @@ export const generalCommands: BotCommand[] = [
               { quoted: ctx.msg ?? undefined }
             );
             return output;
-          } catch {
+          } catch (err) {
+            if (isTransportDisconnectError(err)) throw err;
             // Fall back to plain reply below
           }
         }
@@ -719,9 +726,8 @@ export const generalCommands: BotCommand[] = [
     cooldownSeconds: 2,
     execute: async (ctx) => {
       const start = performance.now();
-      const msgTs = ctx.msg?.messageTimestamp
-        ? Number(ctx.msg.messageTimestamp) * 1000
-        : Date.now();
+      const parsedTs = toTimestampMs(ctx.msg?.messageTimestamp);
+      const msgTs = parsedTs > 0 ? parsedTs : Date.now();
       const inboundDelta = Math.max(1, Math.round(Date.now() - msgTs));
       const execMs = Math.max(0.2, performance.now() - start).toFixed(2);
       const output = `*${loadConfig().botName || 'FADI KING MD'} Pong*\n• Handler Latency: ${execMs} ms\n• Inbound Delta: ${ctx.isSimulated ? '12 ms (Console)' : `${inboundDelta} ms`}`;

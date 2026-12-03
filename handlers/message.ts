@@ -281,7 +281,40 @@ export function isTransportDisconnectError(err: unknown): boolean {
   if (code === 408 || code === 428 || code === 440 || code === 503 || code === 515) {
     return true;
   }
+  if (/upload timeout|media upload/i.test(msg)) {
+    return false;
+  }
   return /connection closed|connection lost|timed out|not connected|stream errored|websocket/i.test(msg);
+}
+
+async function sendWithTimeout(
+  targetSock: WASocket,
+  targetJid: string,
+  content: Parameters<WASocket['sendMessage']>[1],
+  options?: Parameters<WASocket['sendMessage']>[2]
+) {
+  const isObj = Boolean(content && typeof content === 'object');
+  const obj = (isObj ? content : {}) as Record<string, unknown>;
+  const isLargeMedia = 'video' in obj || 'document' in obj || 'audio' in obj;
+  const isAnyMedia = isLargeMedia || 'image' in obj || 'sticker' in obj;
+  const timeoutMs = isLargeMedia ? 45_000 : 22_000;
+  const mergedOptions =
+    isAnyMedia && (!options || options.mediaUploadTimeoutMs === undefined)
+      ? { ...(options || {}), mediaUploadTimeoutMs: isLargeMedia ? 30_000 : 10_000 }
+      : options;
+
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    targetSock.sendMessage(targetJid, content, mergedOptions),
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`WhatsApp sendMessage timed out after ${timeoutMs}ms`)),
+        timeoutMs
+      );
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function markProcessed(id: string | undefined | null, sessionKey = 'main'): boolean {
@@ -709,7 +742,8 @@ export async function handleIncomingMessage(
                 : `@${mentionHandle} ${replyText}`
               : replyText;
 
-          const sent = await sock.sendMessage(
+          const sent = await sendWithTimeout(
+            sock,
             chatId,
             {
               text: finalReply,
@@ -756,22 +790,24 @@ export async function handleIncomingMessage(
       const now = Date.now();
       if (now - (bannedNoticeCooldown.get(banKey) || 0) >= 60_000) {
         bannedNoticeCooldown.set(banKey, now);
-        await sock
-          .sendMessage(
-            chatId,
-            {
-              text: `🚫 *Bot Access Denied:* You are banned from using bot commands.${bannedEntry.reason ? `\n• Reason: ${bannedEntry.reason}` : ''}`,
-            },
-            { quoted: msg }
-          )
-          .catch(() => {});
+        await sendWithTimeout(
+          sock,
+          chatId,
+          {
+            text: `🚫 *Bot Access Denied:* You are banned from using bot commands.${bannedEntry.reason ? `\n• Reason: ${bannedEntry.reason}` : ''}`,
+          },
+          { quoted: msg }
+        ).catch((noticeErr) => {
+          if (isTransportDisconnectError(noticeErr)) onConnectionLost?.(noticeErr);
+        });
       }
       return;
     }
 
     // Permission checks
     if (command.ownerOnly && !isOwner) {
-      await sock.sendMessage(
+      await sendWithTimeout(
+        sock,
         chatId,
         { text: `Access Denied: \`${matchedPrefix}${command.name}\` is restricted to the Bot Owner.` },
         { quoted: msg }
@@ -780,7 +816,8 @@ export async function handleIncomingMessage(
     }
 
     if (command.vipOnly && !isVip) {
-      await sock.sendMessage(
+      await sendWithTimeout(
+        sock,
         chatId,
         { text: `VIP Required: \`${matchedPrefix}${command.name}\` is restricted to authorized VIP users.` },
         { quoted: msg }
@@ -789,7 +826,8 @@ export async function handleIncomingMessage(
     }
 
     if (command.groupOnly && !isGroup) {
-      await sock.sendMessage(
+      await sendWithTimeout(
+        sock,
         chatId,
         { text: `Group Only: \`${matchedPrefix}${command.name}\` can only be used inside WhatsApp groups.` },
         { quoted: msg }
@@ -817,7 +855,8 @@ export async function handleIncomingMessage(
             `Command flood warning: +${senderNumber} repeatedly hit cooldown on ${matchedPrefix}${command.name} (${userCd.hitCount}x)`
           );
         }
-        await sock.sendMessage(
+        await sendWithTimeout(
+          sock,
           chatId,
           { text: `Slow down: wait ${userCd.retryAfterSeconds}s before running \`${matchedPrefix}${command.name}\` again.` },
           { quoted: msg }
@@ -847,55 +886,70 @@ export async function handleIncomingMessage(
       key: NonNullable<WAMessage['key']>;
     }> = [];
     const shouldAutoDelete = cmdTiming.deleteAfterSeconds > 0;
-    const effectiveSock: WASocket = shouldAutoDelete
-      ? new Proxy(sock, {
-          get(target, prop, receiver) {
-            if (prop === 'sendMessage') {
-              return async (
-                targetJid: string,
-                content: Parameters<WASocket['sendMessage']>[1],
-                options?: Parameters<WASocket['sendMessage']>[2]
-              ) => {
-                const sent = await target.sendMessage(targetJid, content, options);
-                const isMetaAction =
-                  content &&
-                  typeof content === 'object' &&
-                  ('react' in content || 'delete' in content || 'pin' in content);
-                if (!isMetaAction && sent?.key?.id) {
-                  trackedSentKeys.push({
-                    jid: sent.key.remoteJid || targetJid,
-                    key: sent.key,
-                  });
-                }
-                return sent;
-              };
+    const effectiveSock: WASocket = new Proxy(sock, {
+      get(target, prop, receiver) {
+        if (prop === 'sendMessage') {
+          return async (
+            targetJid: string,
+            content: Parameters<WASocket['sendMessage']>[1],
+            options?: Parameters<WASocket['sendMessage']>[2]
+          ) => {
+            const isMetaAction =
+              content &&
+              typeof content === 'object' &&
+              ('react' in content || 'delete' in content || 'pin' in content);
+            const sent = await sendWithTimeout(target, targetJid, content, options);
+            if (!isMetaAction && sent?.key?.id) {
+              rememberAiBotSentMsgId(sent.key.id);
+              if (shouldAutoDelete) {
+                trackedSentKeys.push({
+                  jid: sent.key.remoteJid || targetJid,
+                  key: sent.key,
+                });
+              }
             }
-            if (prop === 'relayMessage') {
-              return async (
-                targetJid: string,
-                message: Parameters<WASocket['relayMessage']>[1],
-                options: Parameters<WASocket['relayMessage']>[2]
-              ) => {
-                const relayedId = await target.relayMessage(targetJid, message, options);
-                const effectiveId = relayedId || options?.messageId;
-                if (effectiveId) {
-                  trackedSentKeys.push({
-                    jid: targetJid,
-                    key: {
-                      remoteJid: targetJid,
-                      fromMe: true,
-                      id: effectiveId,
-                    },
-                  });
-                }
-                return relayedId;
-              };
+            return sent;
+          };
+        }
+        if (prop === 'relayMessage') {
+          return async (
+            targetJid: string,
+            message: Parameters<WASocket['relayMessage']>[1],
+            options: Parameters<WASocket['relayMessage']>[2]
+          ) => {
+            let relayTimer: NodeJS.Timeout | undefined;
+            const relayedId = await Promise.race([
+              target.relayMessage(targetJid, message, options),
+              new Promise<never>((_resolve, reject) => {
+                relayTimer = setTimeout(
+                  () => reject(new Error('WhatsApp relayMessage timed out after 25000ms')),
+                  25_000
+                );
+              }),
+            ]).finally(() => {
+              if (relayTimer) clearTimeout(relayTimer);
+            });
+            const effectiveId = relayedId || options?.messageId;
+            if (effectiveId) {
+              rememberAiBotSentMsgId(effectiveId);
+              if (shouldAutoDelete) {
+                trackedSentKeys.push({
+                  jid: targetJid,
+                  key: {
+                    remoteJid: targetJid,
+                    fromMe: true,
+                    id: effectiveId,
+                  },
+                });
+              }
             }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
-          },
-        })
-      : sock;
+            return relayedId;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
 
     const ctx: CommandContext = {
       sock: effectiveSock,
@@ -983,8 +1037,12 @@ export async function handleIncomingMessage(
         onConnectionLost?.(cmdErr);
         return;
       }
-      await sock
-        .sendMessage(chatId, { text: `Command error (${matchedPrefix}${command.name}): ${errText}` }, { quoted: msg })
+      await sendWithTimeout(
+        sock,
+        chatId,
+        { text: `Command error (${matchedPrefix}${command.name}): ${errText}` },
+        { quoted: msg }
+      )
         .then((sent) => {
           if (sent?.key?.id) rememberAiBotSentMsgId(sent.key.id);
         })
