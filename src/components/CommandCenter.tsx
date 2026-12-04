@@ -19,7 +19,7 @@ const categoryLabels: Record<'all' | CommandCategory, string> = {
 };
 
 const DELETE_PRESETS = [0, 5, 10, 30, 60];
-const DELAY_PRESETS = [0, 2, 5, 10];
+const DELAY_PRESETS = [0, 2, 4, 6];
 
 export function CommandCenter({ commands, prefix, adminToken, onRefresh }: CommandCenterProps) {
   const [activeCategory, setActiveCategory] = useState<'all' | CommandCategory>('all');
@@ -104,8 +104,8 @@ export function CommandCenter({ commands, prefix, adminToken, onRefresh }: Comma
     const row = getRowValues(cmd);
     const delaySeconds =
       override?.delaySeconds !== undefined
-        ? override.delaySeconds
-        : Math.max(0, Math.min(300, Math.floor(Number(row.delay) || 0)));
+        ? Math.max(0, Math.min(6, Math.floor(Number(override.delaySeconds) || 0)))
+        : Math.max(0, Math.min(6, Math.floor(Number(row.delay) || 0)));
     const deleteAfterSeconds =
       override?.deleteAfterSeconds !== undefined
         ? override.deleteAfterSeconds
@@ -152,7 +152,7 @@ export function CommandCenter({ commands, prefix, adminToken, onRefresh }: Comma
         : commands.map((c) => c.name);
     if (targetNames.length === 0) return;
 
-    const delaySeconds = Math.max(0, Math.min(300, Math.floor(Number(bulkDelay) || 0)));
+    const delaySeconds = Math.max(0, Math.min(6, Math.floor(Number(bulkDelay) || 0)));
     const deleteAfterSeconds = Math.max(0, Math.min(86400, Math.floor(Number(bulkDeleteAfter) || 0)));
 
     setBulkSaving(true);
@@ -280,13 +280,13 @@ export function CommandCenter({ commands, prefix, adminToken, onRefresh }: Comma
             {/* Bulk Delay */}
             <div className="space-y-1.5">
               <label className="block text-[11px] font-medium text-[#C4BFE0]">
-                Delay Time (sec)
+                Delay Time (0–6 sec max)
               </label>
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
                   min={0}
-                  max={300}
+                  max={6}
                   value={bulkDelay}
                   onChange={(e) => setBulkDelay(e.target.value)}
                   className="w-20 px-2.5 py-1.5 rounded-lg bg-[#0A0714] border border-white/[0.1] font-mono tabular-nums text-xs text-white focus:outline-none focus:border-[#8B5CF6]"
@@ -449,7 +449,7 @@ export function CommandCenter({ commands, prefix, adminToken, onRefresh }: Comma
                       <input
                         type="number"
                         min={0}
-                        max={300}
+                        max={6}
                         aria-label={`Delay seconds for ${cmd.name}`}
                         value={row.delay}
                         onChange={(e) => updateRowDraft(cmd, { delay: e.target.value })}

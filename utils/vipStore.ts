@@ -1125,7 +1125,24 @@ export const vipStore = {
   getCommandTimings(): Record<string, CommandTimingRule> {
     if (!commandTimingsCache) {
       const fromDb = dbGetSync<Record<string, CommandTimingRule>>('command_timings') || {};
-      commandTimingsCache = fromDb && typeof fromDb === 'object' ? { ...fromDb } : {};
+      const cleaned: Record<string, CommandTimingRule> = {};
+      let mutated = false;
+      if (fromDb && typeof fromDb === 'object') {
+        for (const [k, rule] of Object.entries(fromDb)) {
+          const rawDelay = Math.floor(Number(rule?.delaySeconds || 0));
+          const clampedDelay = Math.max(0, Math.min(6, Number.isFinite(rawDelay) ? rawDelay : 0));
+          const rawDel = Math.floor(Number(rule?.deleteAfterSeconds || 0));
+          const clampedDel = Math.max(0, Math.min(86400, Number.isFinite(rawDel) ? rawDel : 0));
+          if (clampedDelay !== rawDelay) mutated = true;
+          if (clampedDelay > 0 || clampedDel > 0) {
+            cleaned[k] = { delaySeconds: clampedDelay, deleteAfterSeconds: clampedDel };
+          }
+        }
+      }
+      commandTimingsCache = cleaned;
+      if (mutated) {
+        dbSetSync('command_timings', cleaned);
+      }
     }
     return { ...commandTimingsCache };
   },
@@ -1136,7 +1153,7 @@ export const vipStore = {
     const map = this.getCommandTimings();
     const rule = map[key];
     return {
-      delaySeconds: Math.max(0, Math.min(300, Math.floor(Number(rule?.delaySeconds || 0)))),
+      delaySeconds: Math.max(0, Math.min(6, Math.floor(Number(rule?.delaySeconds || 0)))),
       deleteAfterSeconds: Math.max(
         0,
         Math.min(86400, Math.floor(Number(rule?.deleteAfterSeconds || 0)))
@@ -1153,7 +1170,7 @@ export const vipStore = {
     const current = this.getCommandTiming(key);
     const delaySeconds =
       typeof patch.delaySeconds === 'number' && Number.isFinite(patch.delaySeconds)
-        ? Math.max(0, Math.min(300, Math.floor(patch.delaySeconds)))
+        ? Math.max(0, Math.min(6, Math.floor(patch.delaySeconds)))
         : current.delaySeconds;
     const deleteAfterSeconds =
       typeof patch.deleteAfterSeconds === 'number' && Number.isFinite(patch.deleteAfterSeconds)
@@ -1183,8 +1200,8 @@ export const vipStore = {
       const current = map[key] || { delaySeconds: 0, deleteAfterSeconds: 0 };
       const delaySeconds =
         typeof patch.delaySeconds === 'number' && Number.isFinite(patch.delaySeconds)
-          ? Math.max(0, Math.min(300, Math.floor(patch.delaySeconds)))
-          : Math.max(0, Math.min(300, Math.floor(Number(current.delaySeconds || 0))));
+          ? Math.max(0, Math.min(6, Math.floor(patch.delaySeconds)))
+          : Math.max(0, Math.min(6, Math.floor(Number(current.delaySeconds || 0))));
       const deleteAfterSeconds =
         typeof patch.deleteAfterSeconds === 'number' && Number.isFinite(patch.deleteAfterSeconds)
           ? Math.max(0, Math.min(86400, Math.floor(patch.deleteAfterSeconds)))

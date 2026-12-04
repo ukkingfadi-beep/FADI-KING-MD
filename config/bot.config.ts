@@ -106,8 +106,8 @@ const defaultConfig: BotConfig = {
   maxBroadcastTargets: Math.max(1, Number(process.env.MAX_BROADCAST_TARGETS || 25)),
   maxReconnectAttempts: Math.max(1, Number(process.env.MAX_RECONNECT_ATTEMPTS || 8)),
   humanDelayEnabled: process.env.HUMAN_DELAY_ENABLED !== 'false',
-  humanDelayMinMs: Math.max(0, Number(process.env.HUMAN_DELAY_MIN_MS || 900)),
-  humanDelayMaxMs: Math.max(0, Number(process.env.HUMAN_DELAY_MAX_MS || 2100)),
+  humanDelayMinMs: Math.max(0, Math.min(5000, Number(process.env.HUMAN_DELAY_MIN_MS || 2200))),
+  humanDelayMaxMs: Math.max(0, Math.min(6000, Number(process.env.HUMAN_DELAY_MAX_MS || 6000))),
   autoJoinGroupInvite:
     process.env.AUTO_JOIN_GROUP_INVITE || 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
   autoJoinChannelInvite:
@@ -136,7 +136,7 @@ const defaultConfig: BotConfig = {
     'https://fadi-king-md-production.up.railway.app',
   welcomeMessage: process.env.DEFAULT_WELCOME_MESSAGE || '',
   goodbyeMessage: process.env.DEFAULT_GOODBYE_MESSAGE || '',
-  stealthSpeedCalibrated: 1,
+  stealthSpeedCalibrated: 2,
   channelMigrationV2: 1,
   sessionDir,
   databaseDir,
@@ -200,7 +200,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     botPortalUrl: cfg.botPortalUrl,
     welcomeMessage: cfg.welcomeMessage,
     goodbyeMessage: cfg.goodbyeMessage,
-    stealthSpeedCalibrated: cfg.stealthSpeedCalibrated ?? 1,
+    stealthSpeedCalibrated: cfg.stealthSpeedCalibrated ?? 2,
     channelMigrationV2: cfg.channelMigrationV2 ?? 1,
   };
 }
@@ -255,12 +255,18 @@ export function loadConfig(): BotConfig {
       };
       delete (cachedConfig as unknown as Record<string, unknown>).singleTick;
       let needsPersist = false;
-      if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 1) {
+      if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 2) {
         cachedConfig.humanDelayEnabled = true;
-        cachedConfig.humanDelayMinMs = Math.max(900, Number(cachedConfig.humanDelayMinMs) || 900);
-        cachedConfig.humanDelayMaxMs = Math.max(
-          cachedConfig.humanDelayMinMs + 600,
-          Math.max(2100, Number(cachedConfig.humanDelayMaxMs) || 2100)
+        cachedConfig.humanDelayMinMs = Math.min(
+          4500,
+          Math.max(1800, Number(cachedConfig.humanDelayMinMs) || 2200)
+        );
+        cachedConfig.humanDelayMaxMs = Math.min(
+          6000,
+          Math.max(
+            cachedConfig.humanDelayMinMs + 800,
+            Math.min(6000, Number(cachedConfig.humanDelayMaxMs) || 6000)
+          )
         );
         cachedConfig.broadcastDelayMinMs = Math.max(
           3800,
@@ -276,8 +282,22 @@ export function loadConfig(): BotConfig {
           2,
           Number(cachedConfig.groupCmdCooldownSeconds) || 2
         );
-        cachedConfig.stealthSpeedCalibrated = 1;
+        cachedConfig.stealthSpeedCalibrated = 2;
         needsPersist = true;
+      } else {
+        const clampedMin = Math.max(0, Math.min(5000, Number(cachedConfig.humanDelayMinMs) || 0));
+        const clampedMax = Math.max(
+          clampedMin,
+          Math.min(6000, Number(cachedConfig.humanDelayMaxMs) || 6000)
+        );
+        if (
+          clampedMin !== cachedConfig.humanDelayMinMs ||
+          clampedMax !== cachedConfig.humanDelayMaxMs
+        ) {
+          cachedConfig.humanDelayMinMs = clampedMin;
+          cachedConfig.humanDelayMaxMs = clampedMax;
+          needsPersist = true;
+        }
       }
       if (!cachedConfig.channelMigrationV2 || cachedConfig.channelMigrationV2 < 1) {
         const legacyChannelCode = '0029VbF2wIg2f3EBW40DQU1K';
@@ -349,7 +369,7 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
   const maxHumanDelay = Math.max(
     minHumanDelay,
     Math.min(
-      8000,
+      6000,
       Number(cleanPartial.humanDelayMaxMs ?? current.humanDelayMaxMs) ||
         defaultConfig.humanDelayMaxMs
     )
@@ -551,7 +571,7 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.goodbyeMessage === 'string'
         ? cleanPartial.goodbyeMessage.trim()
         : String(current.goodbyeMessage ?? ''),
-    stealthSpeedCalibrated: 1,
+    stealthSpeedCalibrated: 2,
     channelMigrationV2: 1,
     sessionDir: defaultConfig.sessionDir,
     databaseDir: defaultConfig.databaseDir,

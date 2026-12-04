@@ -39,8 +39,8 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   maxBroadcastTargets: 25,
   maxReconnectAttempts: 8,
   humanDelayEnabled: true,
-  humanDelayMinMs: 900,
-  humanDelayMaxMs: 2100,
+  humanDelayMinMs: 2200,
+  humanDelayMaxMs: 6000,
   autoJoinGroupInvite: 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
   autoJoinChannelInvite: 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27',
   sendConnectSelfMessage: true,
@@ -722,12 +722,12 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
 
             <div>
               <label className="block text-xs font-medium text-[#C4BFE0] mb-1.5">
-                Human Typing Delay Max (ms)
+                Human Typing Delay Max (ms, max 6000)
               </label>
               <input
                 type="number"
                 min={0}
-                max={8000}
+                max={6000}
                 step={100}
                 value={form.humanDelayMaxMs}
                 onChange={(e) => updateForm({ humanDelayMaxMs: Number(e.target.value) })}

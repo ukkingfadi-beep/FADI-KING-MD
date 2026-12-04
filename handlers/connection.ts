@@ -239,6 +239,8 @@ const subConnectingSince = new Map<string, number>();
 const lastSocketRxAt = new WeakMap<WASocket, number>();
 const lastSocketProbeAt = new WeakMap<WASocket, number>();
 const socketConnectedAt = new WeakMap<WASocket, number>();
+const lastPresenceRefreshAt = new WeakMap<WASocket, number>();
+const nextPresenceRefreshMs = new WeakMap<WASocket, number>();
 const activeProbes = new WeakMap<WASocket, Promise<boolean>>();
 const bootOverlap440Count = new Map<string, number>();
 const messageCache = new Map<string, WAMessage>();
@@ -3189,20 +3191,38 @@ function ensureKeepAliveWatchdog(): void {
           await restoreSessionsInBatches(toRestore.slice(0, 20));
         }
 
-        // 3. Refresh Always-Online presence only on verified healthy sockets
+        // 3. Refresh Always-Online presence at natural jittered 50–75s intervals (avoids robotic 20s pings)
         if (cfg.alwaysOnline) {
-          if (mainSock && botState.status === 'connected' && !isSocketWsDead(mainSock)) {
+          const shouldRefreshPresence = (targetSock: WASocket) => {
+            const lastAt = lastPresenceRefreshAt.get(targetSock) || 0;
+            const gap = nextPresenceRefreshMs.get(targetSock) || 55_000;
+            if (now - lastAt < gap) return false;
+            lastPresenceRefreshAt.set(targetSock, now);
+            nextPresenceRefreshMs.set(targetSock, 50_000 + Math.floor(Math.random() * 25_000));
+            return true;
+          };
+
+          if (
+            mainSock &&
+            botState.status === 'connected' &&
+            !isSocketWsDead(mainSock) &&
+            shouldRefreshPresence(mainSock)
+          ) {
             void mainSock.sendPresenceUpdate('available').catch(() => {});
           }
           let offset = 1;
           for (const entry of vipSubSockets.values()) {
-            if (entry.info.status === 'connected' && !isSocketWsDead(entry.sock)) {
+            if (
+              entry.info.status === 'connected' &&
+              !isSocketWsDead(entry.sock) &&
+              shouldRefreshPresence(entry.sock)
+            ) {
               const target = entry.sock;
               const t = setTimeout(() => {
                 if (!isSocketWsDead(target)) {
                   void target.sendPresenceUpdate('available').catch(() => {});
                 }
-              }, offset * 220);
+              }, offset * 280);
               t.unref?.();
               offset += 1;
             }

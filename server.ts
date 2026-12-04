@@ -800,7 +800,7 @@ async function startServer(): Promise<void> {
         vipOnly: Boolean(c.vipOnly),
         groupOnly: Boolean(c.groupOnly),
         cooldownSeconds: Number(c.cooldownSeconds || 0),
-        delaySeconds: Math.max(0, Math.min(300, Math.floor(Number(rule?.delaySeconds || 0)))),
+        delaySeconds: Math.max(0, Math.min(6, Math.floor(Number(rule?.delaySeconds || 0)))),
         deleteAfterSeconds: Math.max(
           0,
           Math.min(86400, Math.floor(Number(rule?.deleteAfterSeconds || 0)))

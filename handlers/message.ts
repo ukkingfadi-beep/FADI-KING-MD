@@ -373,20 +373,33 @@ export async function handleIncomingMessage(
       const readKey = msg.key;
       const readTimer = setTimeout(() => {
         void sock.readMessages([readKey]).catch(() => {});
-      }, getRandomDelayMs(650, 1550));
+      }, getRandomDelayMs(900, 2200));
       readTimer.unref?.();
     }
 
+    let passiveStartTimer: NodeJS.Timeout | undefined;
+    let passivePresenceTimer: NodeJS.Timeout | undefined;
+    const cancelPassivePresence = () => {
+      if (passiveStartTimer) {
+        clearTimeout(passiveStartTimer);
+        passiveStartTimer = undefined;
+      }
+      if (passivePresenceTimer) {
+        clearTimeout(passivePresenceTimer);
+        passivePresenceTimer = undefined;
+      }
+    };
+
     if (!msg.key.fromMe && (cfg.autoRecording || cfg.autoTyping)) {
       const mode = cfg.autoRecording ? 'recording' : 'composing';
-      const startTimer = setTimeout(() => {
+      passiveStartTimer = setTimeout(() => {
         void sock.sendPresenceUpdate(mode, chatId).catch(() => {});
-      }, getRandomDelayMs(250, 650));
-      startTimer.unref?.();
-      const presenceTimer = setTimeout(() => {
+      }, getRandomDelayMs(350, 850));
+      passiveStartTimer.unref?.();
+      passivePresenceTimer = setTimeout(() => {
         void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
-      }, 3400);
-      if (typeof presenceTimer.unref === 'function') presenceTimer.unref();
+      }, 3600);
+      if (typeof passivePresenceTimer.unref === 'function') passivePresenceTimer.unref();
     }
 
     const { senderJid, senderCandidates, senderNumber } = await resolveSenderInfo(sock, msg);
@@ -465,7 +478,7 @@ export async function handleIncomingMessage(
     ) {
       const now = Date.now();
       const lastReactAt = autoReactChatCooldown.get(chatId) || 0;
-      if (now - lastReactAt >= 2000) {
+      if (now - lastReactAt >= 3500) {
         autoReactChatCooldown.set(chatId, now);
         if (autoReactChatCooldown.size > 500) {
           const oldest = autoReactChatCooldown.keys().next().value;
@@ -482,7 +495,7 @@ export async function handleIncomingMessage(
               },
             })
             .catch(() => {});
-        }, getRandomDelayMs(750, 1800));
+        }, getRandomDelayMs(1100, 2600));
         reactTimer.unref?.();
       }
     }
@@ -717,10 +730,9 @@ export async function handleIncomingMessage(
           });
 
           if (cfg.humanDelayEnabled) {
-            const targetDelay = getRandomDelayMs(
-              Math.max(1000, cfg.humanDelayMinMs),
-              Math.max(2000, cfg.humanDelayMaxMs)
-            );
+            const safeMin = Math.min(4500, Math.max(1000, Number(cfg.humanDelayMinMs) || 2200));
+            const safeMax = Math.min(6000, Math.max(safeMin + 300, Number(cfg.humanDelayMaxMs) || 6000));
+            const targetDelay = Math.min(6000, getRandomDelayMs(safeMin, safeMax));
             const elapsed = Date.now() - startedAt;
             if (elapsed < targetDelay) {
               await new Promise((r) => setTimeout(r, targetDelay - elapsed));
@@ -980,6 +992,8 @@ export async function handleIncomingMessage(
 
     logger.cmd('messageHandler', `${matchedPrefix}${command.name} from +${senderNumber}`);
     try {
+      cancelPassivePresence();
+      const MAX_COMMAND_DELAY_MS = 6_000;
       const isZeroDelayCmd =
         command.name === 'kickall' ||
         command.name === 'multimsg' ||
@@ -987,12 +1001,14 @@ export async function handleIncomingMessage(
       const explicitDelayMs =
         command.name === 'kickall'
           ? 0
-          : Math.min(Math.max(0, cmdTiming.delaySeconds), 60) * 1000;
+          : Math.min(Math.max(0, cmdTiming.delaySeconds), 6) * 1000;
+      const cappedMinHuman = Math.min(5000, Math.max(0, cfg.humanDelayMinMs));
+      const cappedMaxHuman = Math.min(MAX_COMMAND_DELAY_MS, Math.max(cappedMinHuman, cfg.humanDelayMaxMs));
       const humanPaceMs =
-        !isZeroDelayCmd && cfg.humanDelayEnabled && cfg.humanDelayMaxMs > 0
-          ? getRandomDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs)
+        !isZeroDelayCmd && cfg.humanDelayEnabled && cappedMaxHuman > 0
+          ? Math.min(MAX_COMMAND_DELAY_MS, getRandomDelayMs(cappedMinHuman, cappedMaxHuman))
           : 0;
-      const waitMs = Math.max(explicitDelayMs, humanPaceMs);
+      const waitMs = Math.min(MAX_COMMAND_DELAY_MS, Math.max(explicitDelayMs, humanPaceMs));
 
       if (waitMs > 0) {
         const presenceMode =
