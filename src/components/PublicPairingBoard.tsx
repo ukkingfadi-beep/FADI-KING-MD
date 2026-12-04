@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ConnectionStatus, PublicStateResponse } from '../types/bot';
+import { VerifiedBadge } from './VerifiedBadge';
 
 interface PublicPairingBoardProps {
   publicState: PublicStateResponse | null;
@@ -240,8 +241,11 @@ export function PublicPairingBoard({
           )}
         </div>
 
-        <h1 className="text-4xl sm:text-5xl lg:text-[54px] font-extrabold tracking-tight leading-[1.08] bg-gradient-to-b from-white via-[#EDE9FE] to-[#A78BFA] bg-clip-text text-transparent [text-wrap:balance]">
-          {bot?.botName || 'FADI KING MD'}
+        <h1 className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5 text-4xl sm:text-5xl lg:text-[54px] font-extrabold tracking-tight leading-[1.08] [text-wrap:balance]">
+          <span className="bg-gradient-to-b from-white via-[#EDE9FE] to-[#A78BFA] bg-clip-text text-transparent">
+            {bot?.botName || 'FADI KING MD'}
+          </span>
+          <VerifiedBadge size="lg" tooltipPlacement="top" />
         </h1>
 
         <p className="text-sm sm:text-base leading-relaxed text-[#C4BFE0] max-w-md mx-auto">

@@ -17,6 +17,7 @@ import { LiveChatControl } from './components/LiveChatControl';
 import { LiveScreenAdmin } from './components/LiveScreenAdmin';
 import { PublicPairingBoard } from './components/PublicPairingBoard';
 import { SourceExplorer } from './components/SourceExplorer';
+import { VerifiedBadge } from './components/VerifiedBadge';
 import { VipManager } from './components/VipManager';
 import { WaveBackdrop } from './components/WaveBackdrop';
 import type {
@@ -282,40 +283,43 @@ export default function App() {
 
       {/* Top Navigation Bar */}
       <header className="sticky top-0 z-30 border-b border-white/[0.09] bg-[#0A0716]/85 backdrop-blur-xl shadow-[0_4px_24px_rgba(0,0,0,0.45)]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
-          {/* Zone 1: FK Crest + Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => setIsAdminView(false)}
-            className="inline-flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <span className="w-8 h-8 rounded-full bg-gradient-to-br from-[#7C3AED]/45 to-[#3B0764]/75 border border-[#C4B5FD]/45 shadow-[0_0_14px_rgba(139,92,246,0.4)] flex items-center justify-center shrink-0">
-              <svg
-                viewBox="0 0 24 24"
-                className="w-4 h-4 text-[#EDE9FE]"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5z"
-                  stroke="currentColor"
-                  strokeWidth="1.7"
-                />
-                <text
-                  x="12"
-                  y="15"
-                  textAnchor="middle"
-                  fill="currentColor"
-                  fontSize="8"
-                  fontWeight="700"
-                  fontFamily="sans-serif"
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-6">
+          {/* Zone 1: FK Crest + Single-line Brand Wordmark + Verified Badge */}
+          <div className="inline-flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsAdminView(false)}
+              className="inline-flex items-center gap-2 sm:gap-2.5 text-[15px] sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span className="w-8 h-8 rounded-full bg-gradient-to-br from-[#7C3AED]/45 to-[#3B0764]/75 border border-[#C4B5FD]/45 shadow-[0_0_14px_rgba(139,92,246,0.4)] flex items-center justify-center shrink-0">
+                <svg
+                  viewBox="0 0 24 24"
+                  className="w-4 h-4 text-[#EDE9FE]"
+                  fill="none"
+                  aria-hidden="true"
                 >
-                  FK
-                </text>
-              </svg>
-            </span>
-            <span>FADI KING MD</span>
-          </button>
+                  <path
+                    d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5z"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                  />
+                  <text
+                    x="12"
+                    y="15"
+                    textAnchor="middle"
+                    fill="currentColor"
+                    fontSize="8"
+                    fontWeight="700"
+                    fontFamily="sans-serif"
+                  >
+                    FK
+                  </text>
+                </svg>
+              </span>
+              <span>FADI KING MD</span>
+            </button>
+            <VerifiedBadge size="sm" tooltipPlacement="bottom" />
+          </div>
 
           {/* Zone 2: Navigation Links (Public vs Admin) */}
           {!isAdminView ? (
