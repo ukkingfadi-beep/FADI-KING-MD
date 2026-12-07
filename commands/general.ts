@@ -906,6 +906,7 @@ export const generalCommands: BotCommand[] = [
     category: 'general',
     description: 'Bot ki uptime, active groups/chats, RAM, CPU load aur version stats dikhaye',
     usage: 'botinfo',
+    ownerOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const cfg = loadConfig();
@@ -951,6 +952,7 @@ export const generalCommands: BotCommand[] = [
     category: 'general',
     description: 'Persistent reminder set kare jo server restart ke baad bhi waqt par mention kare',
     usage: 'reminder <duration> <message> (e.g. .reminder 30m Check logs)',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => {
       const durationToken = ctx.args[0]?.trim() || '';
@@ -993,6 +995,7 @@ export const generalCommands: BotCommand[] = [
     category: 'general',
     description: 'Apna AFK (Away From Keyboard) status reason ke sath active kare',
     usage: 'afkon [reason]',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => {
       const reason = ctx.text.trim() || 'Busy right now — will reply later.';
@@ -1018,6 +1021,7 @@ export const generalCommands: BotCommand[] = [
     category: 'general',
     description: 'Apna AFK status band kare aur wapas active mode mein aaye',
     usage: 'afkoff',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => {
       const candidates = ctx.senderCandidates?.length

@@ -173,6 +173,7 @@ export const vipCommands: BotCommand[] = [
     category: 'vip',
     description: 'Active VIP numbers aur tiers ki list show kare',
     usage: 'viplist',
+    ownerOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const vips = vipStore.listVips().filter((v) => v.active);
@@ -200,6 +201,7 @@ export const vipCommands: BotCommand[] = [
     category: 'vip',
     description: 'User apna VIP status aur pairing eligibility check kare',
     usage: 'checkvip [number]',
+    ownerOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const target = normalizePhone(ctx.args[0] || ctx.senderNumber);

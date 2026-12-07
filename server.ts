@@ -195,6 +195,18 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/public/commands', (_req, res) => {
+    const commands = getAllCommands().map((c) => ({
+      name: c.name,
+      category: c.category,
+      description: c.description,
+      usage: c.usage,
+      ownerOnly: Boolean(c.ownerOnly),
+      groupOnly: Boolean(c.groupOnly),
+    }));
+    res.json({ ok: true, commands });
+  });
+
   app.get('/api/bot/pair-status', (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const cleanPhone = normalizePhone(String(req.query?.phone || ''));

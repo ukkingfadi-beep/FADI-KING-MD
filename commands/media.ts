@@ -852,6 +852,7 @@ export const mediaCommands: BotCommand[] = [
     category: 'media',
     description: 'View-once photo, video ya voice note ko normal viewable media mein extract kare',
     usage: 'vv (reply to view-once photo/video/voice)',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => {
       if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
@@ -1356,6 +1357,7 @@ export const mediaCommands: BotCommand[] = [
     category: 'media',
     description: 'Replied message ko chat/group se delete kare',
     usage: 'del (reply to message)',
+    ownerOnly: true,
     cooldownSeconds: 1,
     execute: async (ctx) => {
       if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
@@ -1448,6 +1450,7 @@ export const mediaCommands: BotCommand[] = [
     description:
       'Kisi ko bhi mention/number/reply karke uska WhatsApp Status media (photo/video/audio) isi chat aur aapke inbox (IB) mein save kare',
     usage: 'svstatus [@user | number | reply] [all]',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => executeSaveStatusCommand(ctx, false),
   },
@@ -1458,6 +1461,7 @@ export const mediaCommands: BotCommand[] = [
     description:
       'Group mein lagaya ya mention kiya hua WhatsApp Status tag/reply ya @mention karke isi chat aur IB mein save kare',
     usage: 'gcsave [reply to status mention | @user | number] [all]',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => executeSaveStatusCommand(ctx, true),
   },
@@ -1467,6 +1471,7 @@ export const mediaCommands: BotCommand[] = [
     category: 'media',
     description: 'Replied status, photo, video, audio ya View-Once ko aapke inbox (DM) mein bheje',
     usage: 'save (reply to status/media/view-once)',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => {
       if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
@@ -1932,6 +1937,7 @@ export const mediaCommands: BotCommand[] = [
     category: 'media',
     description: 'Mention, reply ya ID se kisi ki bhi profile photo isi chat mein send kare (.savedp)',
     usage: 'savedp (@user / ID / number / reply)',
+    ownerOnly: true,
     cooldownSeconds: 2,
     execute: async (ctx) => {
       if (!ctx.sock || !ctx.msg || ctx.isSimulated) {
@@ -2009,6 +2015,7 @@ export const mediaCommands: BotCommand[] = [
     category: 'media',
     description: 'Replied/mentioned member ka contact vCard banaye taaki owner number save kar sake',
     usage: 'vcf [@user | phone | reply] [Optional Custom Name]',
+    ownerOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const candidates = extractRawTargetCandidates(ctx.msg, ctx.args);
@@ -2980,6 +2987,7 @@ export const mediaCommands: BotCommand[] = [
     description:
       'Encrypted payment-request card bheje jo group admins delete na kar sakein; apni IB mein likhne/reply karne par automatic sab Open GCs mein bhej deta hai',
     usage: 'paymsg [amount] <link | text> (or reply to text/link in IB)',
+    ownerOnly: true,
     cooldownSeconds: 3,
     execute: async (ctx) => {
       const quoted = ctx.msg ? extractQuotedMessage(ctx.msg) : null;

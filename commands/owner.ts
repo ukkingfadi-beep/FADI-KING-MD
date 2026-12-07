@@ -1088,6 +1088,7 @@ export const ownerCommands: BotCommand[] = [
     name: 'antivirus',
     aliases: ['anticrash', 'antibug', 'zeroday', 'crashshield'],
     category: 'owner',
+    ownerOnly: true,
     description: 'Zero-Day Crash, Invisible Unicode Bomb & Anti-Virus Shield control aur blacklist manage kare',
     usage: 'antivirus <on|off|global on|global off|list|unblock @user>',
     execute: async (ctx) => {

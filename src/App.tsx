@@ -6,6 +6,7 @@ import {
   EyeOff,
   Lock,
   LogOut,
+  Monitor,
   Volume2,
   X,
 } from 'lucide-react';
@@ -13,6 +14,7 @@ import { AdminLogsPanel } from './components/AdminLogsPanel';
 import { BanUnbanReports } from './components/BanUnbanReports';
 import { BotControls } from './components/BotControls';
 import { CommandCenter } from './components/CommandCenter';
+import { CommandDemoModal } from './components/CommandDemoModal';
 import { LiveChatControl } from './components/LiveChatControl';
 import { LiveScreenAdmin } from './components/LiveScreenAdmin';
 import { PublicPairingBoard } from './components/PublicPairingBoard';
@@ -91,6 +93,7 @@ export default function App() {
   const [sourceFiles, setSourceFiles] = useState<SourceFileEntry[]>([]);
 
   const [alertsDrawerOpen, setAlertsDrawerOpen] = useState(false);
+  const [commandDemoOpen, setCommandDemoOpen] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [seenAlertIds, setSeenAlertIds] = useState<string[]>(() => {
     try {
@@ -284,39 +287,45 @@ export default function App() {
       {/* Top Navigation Bar */}
       <header className="sticky top-0 z-30 border-b border-white/[0.09] bg-[#0A0716]/85 backdrop-blur-xl shadow-[0_4px_24px_rgba(0,0,0,0.45)]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-6">
-          {/* Zone 1: FK Crest + Single-line Brand Wordmark + Verified Badge */}
+          {/* Zone 1: Admin Panel Trigger (FK Crest Button) + Single-line Brand Wordmark + Verified Badge */}
           <div className="inline-flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setIsAdminView(false)}
-              className="inline-flex items-center gap-2 sm:gap-2.5 text-[15px] sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={handleOpenAdminTrigger}
+              aria-label="Open Admin Panel"
+              title="Admin Panel"
+              className="w-8 h-8 rounded-full bg-gradient-to-br from-[#7C3AED]/45 to-[#3B0764]/75 hover:from-[#8B5CF6]/70 hover:to-[#4C1D95]/90 border border-[#C4B5FD]/45 hover:border-[#DDD6FE]/70 shadow-[0_0_14px_rgba(139,92,246,0.4)] hover:shadow-[0_0_18px_rgba(139,92,246,0.65)] transition-all active:scale-95 flex items-center justify-center shrink-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#A78BFA]"
             >
-              <span className="w-8 h-8 rounded-full bg-gradient-to-br from-[#7C3AED]/45 to-[#3B0764]/75 border border-[#C4B5FD]/45 shadow-[0_0_14px_rgba(139,92,246,0.4)] flex items-center justify-center shrink-0">
-                <svg
-                  viewBox="0 0 24 24"
-                  className="w-4 h-4 text-[#EDE9FE]"
-                  fill="none"
-                  aria-hidden="true"
+              <svg
+                viewBox="0 0 24 24"
+                className="w-4 h-4 text-[#EDE9FE]"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5z"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                />
+                <text
+                  x="12"
+                  y="15"
+                  textAnchor="middle"
+                  fill="currentColor"
+                  fontSize="8"
+                  fontWeight="700"
+                  fontFamily="sans-serif"
                 >
-                  <path
-                    d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5z"
-                    stroke="currentColor"
-                    strokeWidth="1.7"
-                  />
-                  <text
-                    x="12"
-                    y="15"
-                    textAnchor="middle"
-                    fill="currentColor"
-                    fontSize="8"
-                    fontWeight="700"
-                    fontFamily="sans-serif"
-                  >
-                    FK
-                  </text>
-                </svg>
-              </span>
-              <span>FADI KING MD</span>
+                  FK
+                </text>
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsAdminView(false)}
+              className="text-[15px] sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              FADI KING MD
             </button>
             <VerifiedBadge size="sm" tooltipPlacement="bottom" />
           </div>
@@ -355,9 +364,19 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
+              onClick={() => setCommandDemoOpen(true)}
+              aria-label="Open Live Command Demonstration"
+              title="Live Command Demo"
+              className="relative inline-flex items-center justify-center min-w-[40px] min-h-[40px] rounded-full bg-gradient-to-b from-[#7C3AED]/45 to-[#3B0764]/75 hover:from-[#8B5CF6]/70 hover:to-[#4C1D95]/90 border border-[#C4B5FD]/40 shadow-[0_4px_18px_rgba(139,92,246,0.38)] text-white transition-all hover:-translate-y-0.5 active:scale-95 shrink-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#A78BFA]"
+            >
+              <Monitor className="w-4 h-4 text-[#EDE9FE]" />
+            </button>
+
+            <button
+              type="button"
               onClick={openAlertsDrawer}
               aria-label="Open Alert Notifications"
-              className="relative inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="relative inline-flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] px-3 py-2 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Bell className="w-4 h-4 text-[#C4B5FD]" />
               {unreadAlerts > 0 && (
@@ -367,16 +386,7 @@ export default function App() {
               )}
             </button>
 
-            {!isAdminView ? (
-              <button
-                type="button"
-                onClick={handleOpenAdminTrigger}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gradient-to-b from-[#6D28D9]/55 to-[#3B0764]/70 hover:from-[#7C3AED]/70 hover:to-[#4C1D95]/80 border border-[#C4B5FD]/40 shadow-[0_0_16px_rgba(139,92,246,0.28)] text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Lock className="w-3.5 h-3.5 text-[#DDD6FE]" />
-                <span>Admin Panel</span>
-              </button>
-            ) : (
+            {isAdminView && (
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -636,6 +646,11 @@ export default function App() {
           </div>
         </div>
       )}
+      <CommandDemoModal
+        open={commandDemoOpen}
+        onClose={() => setCommandDemoOpen(false)}
+        prefix={publicState?.bot?.prefix || '.'}
+      />
     </div>
   );
 }

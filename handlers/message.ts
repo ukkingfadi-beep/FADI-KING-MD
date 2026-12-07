@@ -182,6 +182,7 @@ const processedMsgIds = new Set<string>();
 const aiBotSentMsgIds = new Set<string>();
 const afkNoticeCooldown = new Map<string, number>();
 const bannedNoticeCooldown = new Map<string, number>();
+const ownerDeniedNoticeCooldown = new Map<string, number>();
 const autoReactChatCooldown = new Map<string, number>();
 let lastMissingGeminiWarnAt = 0;
 
@@ -405,8 +406,19 @@ export async function handleIncomingMessage(
     const { senderJid, senderCandidates, senderNumber } = await resolveSenderInfo(sock, msg);
     rememberUserName(senderJid, msg.pushName);
     rememberUserName(senderNumber, msg.pushName);
-    const isOwner = Boolean(msg.key.fromMe) || vipStore.isOwner(senderNumber);
-    const isVip = isOwner || vipStore.isVip(senderNumber);
+    const senderNumbers = Array.from(
+      new Set(
+        [
+          senderNumber,
+          ...senderCandidates
+            .filter((j) => j.endsWith('@s.whatsapp.net'))
+            .map((j) => normalizePhone(jidUserPart(j))),
+        ].filter(Boolean)
+      )
+    );
+    const isConfiguredOwner = senderNumbers.some((num) => vipStore.isOwner(num));
+    const isOwner = (sessionKey === 'main' && Boolean(msg.key.fromMe)) || isConfiguredOwner;
+    const isVip = isOwner || senderNumbers.some((num) => vipStore.isVip(num));
     const bannedEntry = !isOwner
       ? vipStore.isUserBanned([senderNumber, senderJid, ...senderCandidates])
       : null;
@@ -818,12 +830,23 @@ export async function handleIncomingMessage(
 
     // Permission checks
     if (command.ownerOnly && !isOwner) {
-      await sendWithTimeout(
-        sock,
-        chatId,
-        { text: `Access Denied: \`${matchedPrefix}${command.name}\` is restricted to the Bot Owner.` },
-        { quoted: msg }
-      );
+      const denyKey = `${chatId}:${senderNumber || senderJid}`;
+      const now = Date.now();
+      if (now - (ownerDeniedNoticeCooldown.get(denyKey) || 0) >= 15_000) {
+        ownerDeniedNoticeCooldown.set(denyKey, now);
+        if (ownerDeniedNoticeCooldown.size > 500) {
+          const oldest = ownerDeniedNoticeCooldown.keys().next().value;
+          if (oldest) ownerDeniedNoticeCooldown.delete(oldest);
+        }
+        await sendWithTimeout(
+          sock,
+          chatId,
+          { text: `⛔ Owner Only: \`${matchedPrefix}${command.name}\` is restricted to the Bot Owner.` },
+          { quoted: msg }
+        ).catch((denyErr) => {
+          if (isTransportDisconnectError(denyErr)) onConnectionLost?.(denyErr);
+        });
+      }
       return;
     }
 
