@@ -12,6 +12,8 @@ export interface CommandContext {
   pushName: string;
   isGroup: boolean;
   isOwner: boolean;
+  isPaid: boolean;
+  isActivePairedUser: boolean;
   isVip: boolean;
   prefix: string;
   commandName: string;
@@ -30,6 +32,7 @@ export interface BotCommand {
   description: string;
   usage: string;
   ownerOnly?: boolean;
+  paidOnly?: boolean;
   vipOnly?: boolean;
   groupOnly?: boolean;
   cooldownSeconds?: number;

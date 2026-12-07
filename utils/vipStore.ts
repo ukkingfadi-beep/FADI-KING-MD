@@ -1,7 +1,15 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { loadConfig, normalizePhone } from '../config/bot.config.ts';
+import {
+  getEffectivePaidUsers,
+  getEnvPaidUsers,
+  loadConfig,
+  normalizePaidUserEntry,
+  normalizePhone,
+  parsePaidUserEntries,
+  saveConfig,
+} from '../config/bot.config.ts';
 import {
   dbGetSync,
   dbSeedSync,
@@ -10,7 +18,7 @@ import {
   registerDbHydrationHook,
   resolveDataDir,
 } from './db.ts';
-import { normalizeBareJid } from './jidHelper.ts';
+import { jidUserPart, normalizeBareJid } from './jidHelper.ts';
 
 export type VipTier = 'owner' | 'diamond' | 'gold';
 
@@ -1398,5 +1406,117 @@ export const vipStore = {
     runtimeApiKeysCache = next;
     dbSetSync('api_keys', next);
     return { ...next };
+  },
+
+  listPaidUsers(): { configured: string[]; env: string[]; effective: string[] } {
+    const cfg = loadConfig();
+    const configured = parsePaidUserEntries(cfg.paidUsers);
+    const env = getEnvPaidUsers();
+    const effective = getEffectivePaidUsers(cfg);
+    return { configured, env, effective };
+  },
+
+  addPaidUser(rawEntry: string): {
+    added: boolean;
+    entry?: string;
+    reason?: string;
+    paidUsers: string[];
+  } {
+    const entry = normalizePaidUserEntry(rawEntry);
+    if (!entry) {
+      return {
+        added: false,
+        reason: 'Enter a valid WhatsApp phone number (8-15 digits) or JID (@s.whatsapp.net / @lid).',
+        paidUsers: this.listPaidUsers().configured,
+      };
+    }
+    const current = this.listPaidUsers().configured;
+    const exists = current.some((existing) => existing.toLowerCase() === entry.toLowerCase());
+    if (exists) {
+      return { added: true, entry, paidUsers: current };
+    }
+    const updated = saveConfig({ paidUsers: [...current, entry] });
+    return { added: true, entry, paidUsers: updated.paidUsers };
+  },
+
+  removePaidUser(rawEntry: string): {
+    removed: boolean;
+    reason?: string;
+    paidUsers: string[];
+  } {
+    const current = this.listPaidUsers().configured;
+    const rawTrimmed = String(rawEntry || '').trim().toLowerCase();
+    const normEntry = normalizePaidUserEntry(rawEntry).toLowerCase();
+    const normPhone = normalizePhone(rawEntry);
+
+    const filtered = current.filter((item) => {
+      const lower = item.toLowerCase();
+      if (lower === rawTrimmed || (normEntry && lower === normEntry)) return false;
+      if (normPhone && !item.includes('@') && normalizePhone(item) === normPhone) return false;
+      if (normPhone && lower.endsWith('@s.whatsapp.net') && normalizePhone(jidUserPart(lower)) === normPhone) {
+        return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === current.length) {
+      return {
+        removed: false,
+        reason: 'Entry not found in configured Paid / Authorized users list.',
+        paidUsers: current,
+      };
+    }
+
+    const updated = saveConfig({ paidUsers: filtered });
+    return { removed: true, paidUsers: updated.paidUsers };
+  },
+
+  setPaidUsers(entries: string | string[]): string[] {
+    const parsed = parsePaidUserEntries(entries);
+    const updated = saveConfig({ paidUsers: parsed });
+    return updated.paidUsers;
+  },
+
+  isPaidAuthorized(candidates: string[], numbers: string[] = []): boolean {
+    const effective = getEffectivePaidUsers();
+    if (effective.length === 0) return false;
+
+    const allowedPhones = new Set<string>();
+    const allowedJids = new Set<string>();
+
+    for (const entry of effective) {
+      if (entry.includes('@')) {
+        const bare = normalizeBareJid(entry).toLowerCase();
+        if (bare) allowedJids.add(bare);
+        if (bare.endsWith('@s.whatsapp.net')) {
+          const phone = normalizePhone(jidUserPart(bare));
+          if (phone) allowedPhones.add(phone);
+        }
+      } else {
+        const phone = normalizePhone(entry);
+        if (phone) {
+          allowedPhones.add(phone);
+          allowedJids.add(`${phone}@s.whatsapp.net`);
+        }
+      }
+    }
+
+    for (const num of numbers) {
+      const clean = normalizePhone(num);
+      if (clean && allowedPhones.has(clean)) return true;
+    }
+
+    for (const raw of candidates) {
+      if (!raw) continue;
+      const bare = normalizeBareJid(raw).toLowerCase();
+      if (!bare) continue;
+      if (allowedJids.has(bare)) return true;
+      if (bare.endsWith('@s.whatsapp.net')) {
+        const clean = normalizePhone(jidUserPart(bare));
+        if (clean && allowedPhones.has(clean)) return true;
+      }
+    }
+
+    return false;
   },
 };

@@ -1322,7 +1322,14 @@ export const mediaCommands: BotCommand[] = [
     cooldownSeconds: 2,
     execute: async (ctx) => {
       const vip = vipStore.findVip(ctx.senderNumber);
-      const role = ctx.isOwner ? 'Owner' : vip ? `VIP (${vip.tier.toUpperCase()})` : 'Standard User';
+      const isGeneralOwner = vipStore.isOwner(ctx.senderNumber);
+      const role = ctx.isActivePairedUser
+        ? 'Active Paired Owner'
+        : isGeneralOwner
+          ? 'Bot Owner (Unpaired)'
+          : vip
+            ? `VIP (${vip.tier.toUpperCase()})`
+            : 'Standard User';
       let bio = 'Unavailable';
 
       if (ctx.sock && !ctx.isSimulated) {
@@ -2419,8 +2426,8 @@ export const mediaCommands: BotCommand[] = [
       };
 
       const handleRuntimeApiKeyCommand = async (rawTokens: string[]): Promise<string> => {
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can view or update API keys.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can view or update API keys.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2531,8 +2538,8 @@ export const mediaCommands: BotCommand[] = [
       }
 
       if (sub === 'on' || sub === 'enable') {
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can enable automatic `.voicechg` interception.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can enable automatic `.voicechg` interception.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2558,8 +2565,8 @@ export const mediaCommands: BotCommand[] = [
       }
 
       if (sub === 'off' || sub === 'disable') {
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can disable `.voicechg` interception.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can disable `.voicechg` interception.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2571,8 +2578,8 @@ export const mediaCommands: BotCommand[] = [
       }
 
       if (sub === 'next' || sub === 'once') {
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can arm one-shot `.voicechg next`.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can arm one-shot `.voicechg next`.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2585,8 +2592,8 @@ export const mediaCommands: BotCommand[] = [
       }
 
       if (sub === 'global') {
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can change global `.voicechg` settings.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can change global `.voicechg` settings.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2618,8 +2625,8 @@ export const mediaCommands: BotCommand[] = [
           await ctx.reply(msg);
           return msg;
         }
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can change the default female voice preset.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can change the default female voice preset.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2639,8 +2646,8 @@ export const mediaCommands: BotCommand[] = [
       }
 
       if (sub === 'trigger') {
-        if (!ctx.isOwner) {
-          const msg = 'Access Denied: Only the Bot Owner can update the `.voicechg` trigger keyword.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can update the `.voicechg` trigger keyword.';
           await ctx.reply(msg);
           return msg;
         }
@@ -2757,8 +2764,8 @@ export const mediaCommands: BotCommand[] = [
     usage: 'setkey <API_KEY_1> [API_KEY_2] | status | clear',
     cooldownSeconds: 2,
     execute: async (ctx) => {
-      if (!ctx.isOwner) {
-        const msg = 'Access Denied: Only the Bot Owner can configure API keys.';
+      if (!ctx.isActivePairedUser) {
+        const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can configure API keys.';
         await ctx.reply(msg);
         return msg;
       }
@@ -3020,15 +3027,13 @@ export const mediaCommands: BotCommand[] = [
       }
 
       try {
-        const cfg = loadConfig();
         const botJids = await getBotJids(ctx.sock);
         const botUserParts = new Set(botJids.map((j) => jidUserPart(j)).filter(Boolean));
         const chatTargets = [ctx.chatId, ctx.msg?.key?.remoteJidAlt].filter(Boolean) as string[];
         const isOwnBotInbox =
           !ctx.isGroup &&
-          ctx.isOwner &&
-          (chatTargets.some((j) => botUserParts.has(jidUserPart(j))) ||
-            (!ctx.msg?.key?.fromMe && ctx.senderNumber === normalizePhone(cfg.ownerNumber)));
+          ctx.isActivePairedUser &&
+          chatTargets.some((j) => botUserParts.has(jidUserPart(j)));
 
         const ownPn = normalizePhone(jidUserPart(ctx.sock.user?.id));
         const senderPn = isValidPhone(ctx.senderNumber) ? ctx.senderNumber : '';

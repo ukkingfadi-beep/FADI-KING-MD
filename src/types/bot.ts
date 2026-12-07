@@ -104,6 +104,8 @@ export interface BotConfigView {
   botPortalUrl?: string;
   welcomeMessage?: string;
   goodbyeMessage?: string;
+  paidUsers?: string[];
+  effectivePaidUsers?: string[];
 }
 
 export interface BlockedCallerEntry {
@@ -214,6 +216,7 @@ export interface CommandItem {
   description: string;
   usage: string;
   ownerOnly: boolean;
+  paidOnly?: boolean;
   vipOnly: boolean;
   groupOnly: boolean;
   cooldownSeconds?: number;

@@ -330,6 +330,47 @@ function markProcessed(id: string | undefined | null, sessionKey = 'main'): bool
   return true;
 }
 
+async function resolveActivePairedUser(
+  sock: WASocket,
+  msg: WAMessage,
+  senderCandidates: string[],
+  senderNumbers: string[]
+): Promise<boolean> {
+  const isRegistered = sock.authState?.creds?.registered !== false;
+  const hasSocketIdentity = Boolean(sock.user?.id || sock.authState?.creds?.me?.id);
+  if (!isRegistered || !hasSocketIdentity) {
+    return false;
+  }
+
+  const botJids = await getBotJids(sock);
+  if (botJids.length === 0) {
+    return false;
+  }
+
+  if (msg.key?.fromMe) {
+    return true;
+  }
+
+  const botBareJids = new Set(
+    botJids.map((j) => normalizeBareJid(j).toLowerCase()).filter(Boolean)
+  );
+  const botPhones = new Set(
+    botJids
+      .filter((j) => j.endsWith('@s.whatsapp.net'))
+      .map((j) => normalizePhone(jidUserPart(j)))
+      .filter(Boolean)
+  );
+
+  if (senderCandidates.some((c) => botBareJids.has(normalizeBareJid(c).toLowerCase()))) {
+    return true;
+  }
+  if (senderNumbers.some((n) => Boolean(n) && botPhones.has(normalizePhone(n)))) {
+    return true;
+  }
+
+  return false;
+}
+
 export async function handleIncomingMessage(
   sock: WASocket,
   msg: WAMessage,
@@ -416,10 +457,14 @@ export async function handleIncomingMessage(
         ].filter(Boolean)
       )
     );
-    const isConfiguredOwner = senderNumbers.some((num) => vipStore.isOwner(num));
-    const isOwner = (sessionKey === 'main' && Boolean(msg.key.fromMe)) || isConfiguredOwner;
-    const isVip = isOwner || senderNumbers.some((num) => vipStore.isVip(num));
-    const bannedEntry = !isOwner
+    const isActivePairedUser = await resolveActivePairedUser(
+      sock,
+      msg,
+      senderCandidates,
+      senderNumbers
+    );
+    const isVip = isActivePairedUser || senderNumbers.some((num) => vipStore.isVip(num));
+    const bannedEntry = !isActivePairedUser
       ? vipStore.isUserBanned([senderNumber, senderJid, ...senderCandidates])
       : null;
 
@@ -437,7 +482,7 @@ export async function handleIncomingMessage(
         body,
         chatId,
         senderCandidates,
-        isOwner
+        isActivePairedUser
       );
       if (gcStatusBlocked) return;
 
@@ -447,7 +492,7 @@ export async function handleIncomingMessage(
         body,
         chatId,
         senderCandidates,
-        isOwner
+        isActivePairedUser
       );
       if (mentionBlocked) return;
 
@@ -457,7 +502,7 @@ export async function handleIncomingMessage(
         body,
         chatId,
         senderCandidates,
-        isOwner
+        isActivePairedUser
       );
       if (antilinkBlocked) return;
 
@@ -467,7 +512,7 @@ export async function handleIncomingMessage(
         body,
         chatId,
         senderCandidates,
-        isOwner
+        isActivePairedUser
       );
       if (scamBlocked) return;
 
@@ -476,7 +521,7 @@ export async function handleIncomingMessage(
         msg,
         chatId,
         senderCandidates,
-        isOwner
+        isActivePairedUser
       );
       if (advancedBlocked) return;
     }
@@ -486,7 +531,7 @@ export async function handleIncomingMessage(
       cfg.autoReact &&
       !msg.key.fromMe &&
       msg.key.id &&
-      (cfg.mode !== 'self' || isOwner)
+      (cfg.mode !== 'self' || isActivePairedUser)
     ) {
       const now = Date.now();
       const lastReactAt = autoReactChatCooldown.get(chatId) || 0;
@@ -560,7 +605,7 @@ export async function handleIncomingMessage(
         const shouldAutoConvertOutgoing =
           Boolean(msg.key.fromMe) &&
           (vcStatus.chatEnabled || vcStatus.globalAutoFromMe || oneShot.matched);
-        const shouldTriggerExplicitly = hasTriggerText && (isOwner || isVip);
+        const shouldTriggerExplicitly = hasTriggerText && (isActivePairedUser || isVip);
 
         if ((shouldAutoConvertOutgoing || shouldTriggerExplicitly) && tryLockVoiceChgMsg(incomingMsgId)) {
           try {
@@ -636,14 +681,12 @@ export async function handleIncomingMessage(
       if (isGroup && body) {
         recordChatMessage(chatId, senderJid, msg.pushName || `+${senderNumber}`, body);
       }
-      // If Owner has Auto-IB-Forward enabled and posts a non-command link/text inside the Bot's own IB,
+      // If the active paired user has Auto-IB-Forward enabled and posts a non-command link/text inside the Bot's own IB,
       // dispatch it automatically to all Open GCs with Anti-Delete Lock!
-      if (!isGroup && isOwner && cfg.autoForwardIbToOpenGcs) {
+      if (!isGroup && isActivePairedUser && cfg.autoForwardIbToOpenGcs) {
         const ownBotPhone = normalizePhone(jidUserPart(sock.user?.id));
         const chatPhone = normalizePhone(jidUserPart(chatId));
-        const isOwnBotInbox =
-          (ownBotPhone && chatPhone === ownBotPhone) ||
-          (!msg.key.fromMe && senderNumber === normalizePhone(cfg.ownerNumber));
+        const isOwnBotInbox = Boolean(ownBotPhone && chatPhone === ownBotPhone);
         if (isOwnBotInbox && !body.startsWith('*Protected Open-GC') && !body.startsWith('Delivered to ')) {
           const result = await dispatchOpenGcProtectedPost(sock, body);
           await sock
@@ -674,7 +717,11 @@ export async function handleIncomingMessage(
       const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;
       const shouldReplyWithAi = isGroup
         ? Boolean(groupCfg?.aiEnabled) && !bannedEntry && !isBotOwnAiEcho
-        : Boolean(cfg.aiEnabled) && !msg.key.fromMe && !bannedEntry && (cfg.mode !== 'self' || isOwner) && !isBotOwnAiEcho;
+        : Boolean(cfg.aiEnabled) &&
+          !msg.key.fromMe &&
+          !bannedEntry &&
+          (cfg.mode !== 'self' || isActivePairedUser) &&
+          !isBotOwnAiEcho;
 
       if (shouldReplyWithAi && body.trim().length > 0 && !isGeminiConfigured()) {
         const now = Date.now();
@@ -794,8 +841,8 @@ export async function handleIncomingMessage(
       return;
     }
 
-    // Private Mode guard: strictly Owner ONLY (non-owners blocked from all bot commands)
-    if (cfg.mode === 'self' && !isOwner) return;
+    // Private Mode guard: strictly the actively paired bot user ONLY
+    if (cfg.mode === 'self' && !isActivePairedUser) return;
     if (!matchedPrefix) return;
 
     const withoutPrefix = withoutPrefixCandidate;
@@ -828,9 +875,10 @@ export async function handleIncomingMessage(
       return;
     }
 
-    // Permission checks
-    if (command.ownerOnly && !isOwner) {
-      const denyKey = `${chatId}:${senderNumber || senderJid}`;
+    // Permission checks: restricted owner / settings / auto-feature commands ONLY for the actively paired user
+    const isRestrictedCommand = Boolean(command.paidOnly || command.ownerOnly);
+    if (isRestrictedCommand && !isActivePairedUser) {
+      const denyKey = `${sessionKey}:${chatId}:${senderNumber || senderJid}`;
       const now = Date.now();
       if (now - (ownerDeniedNoticeCooldown.get(denyKey) || 0) >= 15_000) {
         ownerDeniedNoticeCooldown.set(denyKey, now);
@@ -841,7 +889,9 @@ export async function handleIncomingMessage(
         await sendWithTimeout(
           sock,
           chatId,
-          { text: `⛔ Owner Only: \`${matchedPrefix}${command.name}\` is restricted to the Bot Owner.` },
+          {
+            text: `⛔ Restricted Owner Command: \`${matchedPrefix}${command.name}\` can only be executed by the user who has actively paired this bot.`,
+          },
           { quoted: msg }
         ).catch((denyErr) => {
           if (isTransportDisconnectError(denyErr)) onConnectionLost?.(denyErr);
@@ -873,7 +923,7 @@ export async function handleIncomingMessage(
     const cmdTiming = vipStore.getCommandTiming(command.name);
 
     // Per-user and per-group anti-spam command cooldowns
-    if (!isOwner) {
+    if (!isActivePairedUser) {
       const userCooldownSec = Math.max(
         cfg.cmdCooldownSeconds,
         command.cooldownSeconds || 0,
@@ -995,7 +1045,9 @@ export async function handleIncomingMessage(
       senderNumber,
       pushName: msg.pushName || 'WhatsApp User',
       isGroup,
-      isOwner,
+      isOwner: isActivePairedUser,
+      isPaid: isActivePairedUser,
+      isActivePairedUser,
       isVip,
       prefix: matchedPrefix,
       commandName: command.name,
@@ -1101,7 +1153,8 @@ export async function handleIncomingMessage(
 
 export async function executeConsoleCommand(
   rawInput: string,
-  senderNumber?: string
+  senderNumber?: string,
+  options?: { fromAdminConsole?: boolean }
 ): Promise<{ ok: boolean; output: string; command?: string }> {
   try {
     const cfg = loadConfig();
@@ -1127,10 +1180,26 @@ export async function executeConsoleCommand(
     }
 
     const effectiveNumber = normalizePhone(senderNumber || cfg.ownerNumber);
-    const isOwner = vipStore.isOwner(effectiveNumber);
-    const isVip = isOwner || vipStore.isVip(effectiveNumber);
+    const { getBotSnapshot } = await import('./connection.ts');
+    const snap = getBotSnapshot();
+    const activePairedPhones = new Set<string>();
+    if (snap.status === 'connected' && snap.connectedUser?.phone) {
+      const mainPhone = normalizePhone(snap.connectedUser.phone);
+      if (mainPhone) activePairedPhones.add(mainPhone);
+    }
+    for (const sub of snap.subSessions) {
+      if (sub.status === 'connected') {
+        const subPhone = normalizePhone(sub.connectedUser?.phone || sub.phone);
+        if (subPhone) activePairedPhones.add(subPhone);
+      }
+    }
 
-    const consoleBanned = !isOwner ? vipStore.isUserBanned([effectiveNumber]) : null;
+    const isActivePairedUser =
+      Boolean(options?.fromAdminConsole && !senderNumber) ||
+      (Boolean(effectiveNumber) && activePairedPhones.has(effectiveNumber));
+    const isVip = isActivePairedUser || vipStore.isVip(effectiveNumber);
+
+    const consoleBanned = !isActivePairedUser ? vipStore.isUserBanned([effectiveNumber]) : null;
     if (consoleBanned) {
       return {
         ok: false,
@@ -1138,8 +1207,11 @@ export async function executeConsoleCommand(
       };
     }
 
-    if (command.ownerOnly && !isOwner) {
-      return { ok: false, output: `Access Denied: ${command.name} requires Owner privileges.` };
+    if ((command.paidOnly || command.ownerOnly) && !isActivePairedUser) {
+      return {
+        ok: false,
+        output: `Access Denied: ${command.name} can only be executed by the user who has actively paired the bot.`,
+      };
     }
 
     const replies: string[] = [];
@@ -1150,9 +1222,11 @@ export async function executeConsoleCommand(
       senderJid: `${effectiveNumber}@s.whatsapp.net`,
       senderCandidates: [`${effectiveNumber}@s.whatsapp.net`],
       senderNumber: effectiveNumber,
-      pushName: isOwner ? cfg.ownerName : 'Console Operator',
+      pushName: isActivePairedUser ? cfg.ownerName : 'Console Operator',
       isGroup: command.groupOnly ? true : false,
-      isOwner,
+      isOwner: isActivePairedUser,
+      isPaid: isActivePairedUser,
+      isActivePairedUser,
       isVip,
       prefix: matchedPrefix || cfg.prefix,
       commandName: command.name,

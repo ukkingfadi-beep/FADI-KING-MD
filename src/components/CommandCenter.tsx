@@ -15,7 +15,7 @@ const categoryLabels: Record<'all' | CommandCategory, string> = {
   vip: 'B. VIP & Pairing',
   group: 'C. Group Admin',
   media: 'D. Media & Utility',
-  owner: 'E. Owner',
+  owner: 'E. Owner (Paired)',
 };
 
 const DELETE_PRESETS = [0, 5, 10, 30, 60];
@@ -405,10 +405,10 @@ export function CommandCenter({ commands, prefix, adminToken, onRefresh }: Comma
                       <span className="text-xs text-[#A78BFA] capitalize">
                         {cmd.category}
                       </span>
-                      {cmd.ownerOnly && (
+                      {(cmd.paidOnly ?? cmd.ownerOnly) && (
                         <>
                           <span aria-hidden="true" className="text-[#6F6891]">·</span>
-                          <span className="text-xs text-amber-300">Owner Only</span>
+                          <span className="text-xs text-amber-300">Paired Owner Only</span>
                         </>
                       )}
                       {cmd.groupOnly && (

@@ -19,6 +19,7 @@ interface PublicCommandEntry {
   description: string;
   usage: string;
   ownerOnly: boolean;
+  paidOnly?: boolean;
   groupOnly: boolean;
 }
 
@@ -560,6 +561,18 @@ const FALLBACK_COMMANDS: PublicCommandEntry[] = FEATURED_COMMAND_ORDER.map((name
     'play',
     'tiktok',
   ].includes(name),
+  paidOnly: ![
+    'menu',
+    'ai',
+    'pair',
+    'ping',
+    'alive',
+    's',
+    'toimg',
+    'voicechg',
+    'play',
+    'tiktok',
+  ].includes(name),
   groupOnly: false,
 }));
 
@@ -771,7 +784,7 @@ export function CommandDemoModal({
         {
           id: `${baseId}-cmd`,
           side: 'owner',
-          senderLabel: currentCmd.ownerOnly ? 'Bot Owner' : 'WhatsApp User',
+          senderLabel: (currentCmd.paidOnly ?? currentCmd.ownerOnly) ? 'Paired Owner' : 'WhatsApp User',
           text: fullText,
         },
       ]);
@@ -934,8 +947,8 @@ export function CommandDemoModal({
                 <span aria-hidden="true">·</span>
                 <span>{formatCategoryLabel(currentCmd.category)}</span>
                 <span aria-hidden="true">·</span>
-                <span className={currentCmd.ownerOnly ? 'text-amber-300' : 'text-emerald-300'}>
-                  {currentCmd.ownerOnly ? 'Owner Only' : 'Public'}
+                <span className={(currentCmd.paidOnly ?? currentCmd.ownerOnly) ? 'text-amber-300' : 'text-emerald-300'}>
+                  {(currentCmd.paidOnly ?? currentCmd.ownerOnly) ? 'Paired Owner Only' : 'Public'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">

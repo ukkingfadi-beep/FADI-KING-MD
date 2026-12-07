@@ -58,8 +58,10 @@ for (const cmd of allCommands) {
   const canonical = cmd.name.toLowerCase();
   if (PUBLIC_COMMAND_NAMES.has(canonical)) {
     cmd.ownerOnly = false;
+    cmd.paidOnly = false;
   } else {
     cmd.ownerOnly = true;
+    cmd.paidOnly = true;
   }
   commandMap.set(canonical, cmd);
   if (cmd.aliases) {

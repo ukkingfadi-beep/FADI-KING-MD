@@ -3,7 +3,14 @@ import fs from 'fs';
 import path from 'path';
 import express from 'express';
 import JSZip from 'jszip';
-import { isValidPhone, loadConfig, normalizePhone, saveConfig } from './config/bot.config.ts';
+import {
+  getEffectivePaidUsers,
+  isValidPhone,
+  loadConfig,
+  normalizePhone,
+  parsePaidUserEntries,
+  saveConfig,
+} from './config/bot.config.ts';
 import { findCommand, getAllCommands } from './commands/index.ts';
 import {
   applyAlwaysOnlinePresenceAcrossSockets,
@@ -201,7 +208,8 @@ async function startServer(): Promise<void> {
       category: c.category,
       description: c.description,
       usage: c.usage,
-      ownerOnly: Boolean(c.ownerOnly),
+      ownerOnly: Boolean(c.paidOnly || c.ownerOnly),
+      paidOnly: Boolean(c.paidOnly || c.ownerOnly),
       groupOnly: Boolean(c.groupOnly),
     }));
     res.json({ ok: true, commands });
@@ -528,6 +536,8 @@ async function startServer(): Promise<void> {
         botPortalUrl: cfg.botPortalUrl,
         welcomeMessage: cfg.welcomeMessage,
         goodbyeMessage: cfg.goodbyeMessage,
+        paidUsers: cfg.paidUsers,
+        effectivePaidUsers: getEffectivePaidUsers(cfg),
       },
       database: getDatabaseStatus(),
       stats: {
@@ -596,7 +606,14 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/config', requireAdmin, (_req, res) => {
-    res.json({ ok: true, config: loadConfig() });
+    const cfg = loadConfig();
+    res.json({
+      ok: true,
+      config: {
+        ...cfg,
+        effectivePaidUsers: getEffectivePaidUsers(cfg),
+      },
+    });
   });
 
   app.patch('/api/config', requireAdmin, async (req, res) => {
@@ -611,10 +628,16 @@ async function startServer(): Promise<void> {
         });
       }
     }
+    const parsedPaidUsers = Array.isArray(body.paidUsers)
+      ? parsePaidUserEntries(body.paidUsers.map(String))
+      : typeof body.paidUsers === 'string'
+        ? parsePaidUserEntries(body.paidUsers)
+        : undefined;
     let updated = saveConfig({
       botName: typeof body.botName === 'string' ? body.botName : undefined,
       ownerName: typeof body.ownerName === 'string' ? body.ownerName : undefined,
       ownerNumber: typeof body.ownerNumber === 'string' ? body.ownerNumber : undefined,
+      paidUsers: parsedPaidUsers,
       prefix: typeof body.prefix === 'string' ? body.prefix : undefined,
       mode: body.mode === 'self' || body.mode === 'public' ? body.mode : undefined,
       vipOnlyPairing:
@@ -798,6 +821,42 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.get('/api/paid-users', requireAdmin, (_req, res) => {
+    res.json({ ok: true, ...vipStore.listPaidUsers() });
+  });
+
+  app.post('/api/paid-users', requireAdmin, (req, res) => {
+    const rawEntry = String(req.body?.entry || req.body?.number || '').trim();
+    const result = vipStore.addPaidUser(rawEntry);
+    if (!result.added || !result.entry) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          result.reason ||
+          'Enter a valid phone number (8-15 digits) or WhatsApp JID (@s.whatsapp.net / @lid).',
+      });
+    }
+    logger.info('paidUsers', `Authorized paid command user: ${result.entry}`);
+    return res.json({
+      ok: true,
+      entry: result.entry,
+      ...vipStore.listPaidUsers(),
+    });
+  });
+
+  app.delete('/api/paid-users/:entry', requireAdmin, (req, res) => {
+    const rawEntry = decodeURIComponent(String(req.params.entry || ''));
+    const result = vipStore.removePaidUser(rawEntry);
+    if (!result.removed) {
+      return res.status(400).json({ ok: false, error: result.reason || 'Entry not found.' });
+    }
+    logger.info('paidUsers', `Removed paid command user: ${rawEntry}`);
+    return res.json({
+      ok: true,
+      ...vipStore.listPaidUsers(),
+    });
+  });
+
   app.get('/api/commands', requireAdmin, (_req, res) => {
     const timings = vipStore.getCommandTimings();
     const commands = getAllCommands().map((c) => {
@@ -808,7 +867,8 @@ async function startServer(): Promise<void> {
         category: c.category,
         description: c.description,
         usage: c.usage,
-        ownerOnly: Boolean(c.ownerOnly),
+        ownerOnly: Boolean(c.paidOnly || c.ownerOnly),
+        paidOnly: Boolean(c.paidOnly || c.ownerOnly),
         vipOnly: Boolean(c.vipOnly),
         groupOnly: Boolean(c.groupOnly),
         cooldownSeconds: Number(c.cooldownSeconds || 0),
@@ -874,7 +934,9 @@ async function startServer(): Promise<void> {
   app.post('/api/commands/execute', requireAdmin, async (req, res) => {
     const input = String(req.body?.input || '');
     const senderNumber = typeof req.body?.senderNumber === 'string' ? req.body.senderNumber : undefined;
-    const result = await executeConsoleCommand(input, senderNumber);
+    const result = await executeConsoleCommand(input, senderNumber, {
+      fromAdminConsole: !senderNumber,
+    });
     res.json(result);
   });
 

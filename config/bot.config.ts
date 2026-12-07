@@ -19,6 +19,7 @@ export interface BotConfig {
   botName: string;
   ownerNumber: string;
   ownerName: string;
+  paidUsers: string[];
   prefix: string;
   mode: BotMode;
   vipOnlyPairing: boolean;
@@ -82,10 +83,58 @@ export function isValidPhone(digits: string): boolean {
   return /^[1-9][0-9]{7,14}$/.test(digits);
 }
 
+export function normalizePaidUserEntry(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) {
+    const cleanedJid = trimmed.replace(/:\d+(?=@)/, '').trim().toLowerCase();
+    const [userPart, domainPart] = cleanedJid.split('@');
+    if (!userPart || !domainPart) return '';
+    if (domainPart === 's.whatsapp.net') {
+      const cleanPhone = normalizePhone(userPart);
+      return isValidPhone(cleanPhone) ? `${cleanPhone}@s.whatsapp.net` : '';
+    }
+    if (domainPart === 'lid' && /^[0-9]{5,30}$/.test(userPart)) {
+      return `${userPart}@lid`;
+    }
+    return /^[a-z0-9._-]{3,40}@[a-z0-9.-]+$/i.test(cleanedJid) ? cleanedJid : '';
+  }
+  const cleanPhone = normalizePhone(trimmed);
+  return isValidPhone(cleanPhone) ? cleanPhone : '';
+}
+
+export function parsePaidUserEntries(raw: string | string[] | undefined | null): string[] {
+  const parts = Array.isArray(raw)
+    ? raw.map((v) => String(v || ''))
+    : typeof raw === 'string'
+      ? raw.split(/[\s,;]+/)
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const norm = normalizePaidUserEntry(part);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+export function getEnvPaidUsers(): string[] {
+  return parsePaidUserEntries([
+    process.env.PAID_USERS || '',
+    process.env.AUTHORIZED_USERS || '',
+  ].join(','));
+}
+
 const defaultConfig: BotConfig = {
   botName: process.env.BOT_NAME || 'FADI KING MD',
   ownerNumber: normalizePhone(process.env.OWNER_NUMBER || '923169760375'),
   ownerName: process.env.OWNER_NAME || 'FADI KING',
+  paidUsers: [],
   prefix: process.env.DEFAULT_PREFIX || '.',
   mode: process.env.BOT_MODE === 'self' ? 'self' : 'public',
   vipOnlyPairing: process.env.VIP_ONLY_PAIRING === 'true',
@@ -156,6 +205,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     botName: cfg.botName,
     ownerNumber: cfg.ownerNumber,
     ownerName: cfg.ownerName,
+    paidUsers: cfg.paidUsers,
     prefix: cfg.prefix,
     mode: cfg.mode,
     vipOnlyPairing: cfg.vipOnlyPairing,
@@ -219,6 +269,7 @@ export function loadConfig(): BotConfig {
         botName: String(fromDb.botName || '').trim() || defaultConfig.botName,
         ownerName: String(fromDb.ownerName || '').trim() || defaultConfig.ownerName,
         ownerNumber: normalizePhone(fromDb.ownerNumber || defaultConfig.ownerNumber),
+        paidUsers: parsePaidUserEntries(fromDb.paidUsers),
         prefix: String(fromDb.prefix || '').trim().slice(0, 3) || defaultConfig.prefix,
         mode: fromDb.mode === 'self' ? 'self' : 'public',
         vipOnlyPairing:
@@ -394,6 +445,10 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       const currentClean = normalizePhone(current.ownerNumber ?? defaultConfig.ownerNumber);
       return isValidPhone(currentClean) ? currentClean : defaultConfig.ownerNumber;
     })(),
+    paidUsers:
+      cleanPartial.paidUsers !== undefined
+        ? parsePaidUserEntries(cleanPartial.paidUsers)
+        : parsePaidUserEntries(current.paidUsers),
     prefix:
       (typeof cleanPartial.prefix === 'string' ? cleanPartial.prefix : current.prefix || '.')
         .trim()
@@ -580,4 +635,9 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
   const persistable = toPersistableConfig(next);
   dbSetSync('settings', persistable);
   return next;
+}
+
+export function getEffectivePaidUsers(cfg?: BotConfig): string[] {
+  const effectiveCfg = cfg || loadConfig();
+  return parsePaidUserEntries([...(effectiveCfg.paidUsers || []), ...getEnvPaidUsers()]);
 }

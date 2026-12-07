@@ -383,12 +383,15 @@ export async function resolveSenderInfo(
       : msg.key?.remoteJidAlt || chatId;
   const primaryBare = normalizeBareJid(primaryRaw);
 
-  if (primaryBare && isLidUser(primaryBare) && sock.signalRepository?.lidMapping?.getPNForLID) {
-    try {
-      const pn = await sock.signalRepository.lidMapping.getPNForLID(primaryBare);
-      if (pn) add(pn);
-    } catch {
-      // Ignore mapping failure
+  if (sock.signalRepository?.lidMapping?.getPNForLID) {
+    for (const candidate of Array.from(candidates)) {
+      if (!isLidUser(candidate)) continue;
+      try {
+        const pn = await sock.signalRepository.lidMapping.getPNForLID(candidate);
+        if (pn) add(pn);
+      } catch {
+        // Ignore mapping failure
+      }
     }
   }
 

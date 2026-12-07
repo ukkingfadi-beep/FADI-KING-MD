@@ -583,8 +583,8 @@ export const ownerCommands: BotCommand[] = [
       const cfg = loadConfig();
 
       if (arg0 === 'setkey' || arg0 === 'key') {
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: \`${ctx.prefix}ai setkey\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}ai setkey\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -615,8 +615,8 @@ export const ownerCommands: BotCommand[] = [
       }
 
       if (arg0 === 'global') {
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: \`${ctx.prefix}ai global\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}ai global\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -634,19 +634,10 @@ export const ownerCommands: BotCommand[] = [
       if (arg0 === 'on' || arg0 === 'off') {
         const enabled = arg0 === 'on';
         if (ctx.isGroup) {
-          if (!ctx.isOwner) {
-            if (!ctx.sock || ctx.isSimulated) {
-              const msg = 'Group Admin or Owner permission required.';
-              await ctx.reply(msg);
-              return msg;
-            }
-            const meta = await getCachedGroupMetadata(ctx.sock, ctx.chatId, true);
-            const senderP = findParticipant(meta.participants, ctx.senderCandidates || [ctx.senderJid]);
-            if (!isParticipantAdmin(senderP)) {
-              const msg = 'Only Group Admins or the Bot Owner can toggle AI chat in this group.';
-              await ctx.reply(msg);
-              return msg;
-            }
+          if (!ctx.isActivePairedUser) {
+            const msg = `⛔ Restricted Owner Command: Toggling \`${ctx.prefix}ai ${arg0}\` can only be executed by the user who has actively paired this bot.`;
+            await ctx.reply(msg);
+            return msg;
           }
           vipStore.updateGroupConfig(ctx.chatId, { aiEnabled: enabled });
           const missingKeyNote =
@@ -660,8 +651,8 @@ export const ownerCommands: BotCommand[] = [
           return msg;
         }
 
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: DM \`${ctx.prefix}ai ${arg0}\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: DM \`${ctx.prefix}ai ${arg0}\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -1097,8 +1088,8 @@ export const ownerCommands: BotCommand[] = [
       const cfg = loadConfig();
 
       if (arg0 === 'global') {
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: \`${ctx.prefix}antivirus global\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}antivirus global\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -1116,8 +1107,8 @@ export const ownerCommands: BotCommand[] = [
       }
 
       if (arg0 === 'list' || arg0 === 'threats' || arg0 === 'incidents') {
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: \`${ctx.prefix}antivirus ${arg0}\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}antivirus ${arg0}\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -1152,8 +1143,8 @@ export const ownerCommands: BotCommand[] = [
       }
 
       if (arg0 === 'unblock' || arg0 === 'unban' || arg0 === 'remove' || arg0 === 'clear') {
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: \`${ctx.prefix}antivirus ${arg0}\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}antivirus ${arg0}\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
@@ -1184,19 +1175,10 @@ export const ownerCommands: BotCommand[] = [
       if (arg0 === 'on' || arg0 === 'off') {
         const enabled = arg0 === 'on';
         if (ctx.isGroup) {
-          if (!ctx.isOwner) {
-            if (!ctx.sock || ctx.isSimulated) {
-              const msg = 'Group Admin or Owner permission required.';
-              await ctx.reply(msg);
-              return msg;
-            }
-            const meta = await getCachedGroupMetadata(ctx.sock, ctx.chatId, true);
-            const senderP = findParticipant(meta.participants, ctx.senderCandidates || [ctx.senderJid]);
-            if (!isParticipantAdmin(senderP)) {
-              const msg = 'Only Group Admins or the Bot Owner can toggle Anti-Virus Crash Shield in this group.';
-              await ctx.reply(msg);
-              return msg;
-            }
+          if (!ctx.isActivePairedUser) {
+            const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can toggle Anti-Virus Crash Shield.';
+            await ctx.reply(msg);
+            return msg;
           }
           let activatorJid = '';
           if (enabled) {
@@ -1249,8 +1231,8 @@ export const ownerCommands: BotCommand[] = [
           return msg;
         }
 
-        if (!ctx.isOwner) {
-          const msg = `Access Denied: Global \`${ctx.prefix}antivirus ${arg0}\` is restricted to the Bot Owner.`;
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: Global \`${ctx.prefix}antivirus ${arg0}\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }

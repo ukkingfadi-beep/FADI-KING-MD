@@ -116,12 +116,12 @@ async function verifyGroupAdmins(
       ? ctx.senderCandidates
       : [ctx.senderJid, `${ctx.senderNumber}@s.whatsapp.net`];
   const senderParticipant = findParticipant(participants, senderCandidates);
-  const senderIsAdmin = isParticipantAdmin(senderParticipant) || ctx.isOwner;
+  const senderIsAdmin = isParticipantAdmin(senderParticipant) || ctx.isActivePairedUser;
 
   if (!senderIsAdmin) {
     return {
       ok: false,
-      reason: 'Only Group Admins or Bot Owner can run this command.',
+      reason: 'Only the Active Paired Bot Owner (or authorized Group Admin) can run this command.',
       botIsAdmin,
       participants,
     };
@@ -489,8 +489,8 @@ export const groupCommands: BotCommand[] = [
         }
         targetGroupIds = [targetGroupJid];
       } else if (!ctx.isGroup) {
-        if (!ctx.isOwner) {
-          const msg = 'Only Bot Owner can post GC Status to all open groups from DM/IB.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can post GC Status to all open groups from DM/IB.';
           await ctx.reply(msg);
           return msg;
         }
@@ -699,8 +699,8 @@ export const groupCommands: BotCommand[] = [
       const val = ctx.args[1]?.toLowerCase();
 
       if (sub === 'global') {
-        if (!ctx.isOwner) {
-          const msg = 'Only Bot Owner can change Global Anti-Scam mode.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can change Global Anti-Scam mode.';
           await ctx.reply(msg);
           return msg;
         }
@@ -717,8 +717,8 @@ export const groupCommands: BotCommand[] = [
       }
 
       if (sub === 'strict') {
-        if (!ctx.isOwner) {
-          const msg = 'Only Bot Owner can change Strict Sticker Anti-Scam mode.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can change Strict Sticker Anti-Scam mode.';
           await ctx.reply(msg);
           return msg;
         }
@@ -794,8 +794,8 @@ export const groupCommands: BotCommand[] = [
       const val = ctx.args[1]?.toLowerCase();
 
       if (sub === 'global') {
-        if (!ctx.isOwner) {
-          const msg = 'Only Bot Owner can change Global Anti-Mention Status mode.';
+        if (!ctx.isActivePairedUser) {
+          const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can change Global Anti-Mention Status mode.';
           await ctx.reply(msg);
           return msg;
         }
@@ -866,8 +866,8 @@ export const groupCommands: BotCommand[] = [
           await ctx.reply(check.reason!);
           return check.reason!;
         }
-      } else if (!ctx.isOwner) {
-        const msg = 'Only Bot Owner or Group Admins can ban stickers/media.';
+      } else if (!ctx.isActivePairedUser) {
+        const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can ban stickers/media.';
         await ctx.reply(msg);
         return msg;
       }
@@ -1433,8 +1433,8 @@ export const groupCommands: BotCommand[] = [
         return msg;
       }
 
-      if (!ctx.isOwner) {
-        const msg = 'Only Bot Owner can update the bot profile photo.';
+      if (!ctx.isActivePairedUser) {
+        const msg = '⛔ Restricted Owner Command: Only the user who actively paired this bot can update the bot profile photo.';
         await ctx.reply(msg);
         return msg;
       }
@@ -2427,8 +2427,8 @@ export const groupCommands: BotCommand[] = [
           await ctx.reply(errText);
           return errText;
         }
-      } else if (!ctx.isOwner) {
-        const errText = 'Only Group Admins or Bot Owner can reset group settings.';
+      } else if (!ctx.isActivePairedUser) {
+        const errText = '⛔ Restricted Owner Command: Only the user who actively paired this bot can reset group settings.';
         await ctx.reply(errText);
         return errText;
       }
@@ -2458,21 +2458,10 @@ export const groupCommands: BotCommand[] = [
     usage: 'multimsg <link/message> <quantity: 100|200|300|400|500> | .multimsg stop',
     cooldownSeconds: 2,
     execute: async (ctx) => {
-      // Allow Bot Owner, VIP sub-bot owners, or Group Admins (in groups)
-      if (!ctx.isOwner && !ctx.isVip) {
-        if (ctx.isGroup && !ctx.isSimulated) {
-          const check = await verifyGroupAdmins(ctx, { requireBotAdmin: false });
-          if (!check.ok) {
-            const errText =
-              check.reason || 'Only Group Admins, VIP users, or the Bot Owner can run this command.';
-            await ctx.reply(errText);
-            return errText;
-          }
-        } else {
-          const errText = 'Only Group Admins, VIP users, or the Bot Owner can run this command.';
-          await ctx.reply(errText);
-          return errText;
-        }
+      if (!ctx.isActivePairedUser) {
+        const errText = '⛔ Restricted Owner Command: Only the user who actively paired this bot can run this command.';
+        await ctx.reply(errText);
+        return errText;
       }
 
       const subCmd = ctx.args[0]?.toLowerCase() || '';
