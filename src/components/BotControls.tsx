@@ -979,7 +979,7 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
                   onChange={(e) => updateForm({ jarvisEnabled: e.target.checked })}
                   className="w-4 h-4 accent-[#8B5CF6]"
                 />
-                Jarvis Female AI Mention-Reply (.jarvis on/off)
+                Jarvis Female AI Auto-Reply (.jarvis on/off)
               </label>
 
               <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">

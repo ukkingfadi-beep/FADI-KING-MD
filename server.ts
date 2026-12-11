@@ -104,6 +104,8 @@ const SOURCE_FILES = [
   'utils/chatHistoryStore.ts',
   'utils/reminderStore.ts',
   'utils/geminiService.ts',
+  'utils/jarvisService.ts',
+  'utils/voiceChanger.ts',
   'utils/db.ts',
   'utils/mongoAuthState.ts',
   'server.ts',

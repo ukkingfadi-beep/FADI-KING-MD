@@ -5,7 +5,6 @@ import type { CommandContext } from '../commands/types.ts';
 import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
 import {
   generateJarvisReply,
-  isBotExplicitlyMentioned,
   stripBotMentionFromText,
   synthesizeJarvisFemaleVoice,
 } from '../utils/jarvisService.ts';
@@ -730,172 +729,174 @@ export async function handleIncomingMessage(
         body.startsWith('Access Denied:') ||
         body.startsWith('Group Admin or Owner');
 
-      // Jarvis Female AI: when ON, trigger ONLY when the bot is explicitly mentioned (@bot)
+      // Jarvis Female AI: when ON, reply to every incoming user message (DM, reply, or group)
+      // while strictly ignoring bot's own messages, newsletters/broadcasts, and dot commands
+      const isNewsletterOrBroadcast =
+        chatId.endsWith('@newsletter') || chatId.endsWith('@broadcast');
       if (
         cfg.jarvisEnabled &&
+        !isNewsletterOrBroadcast &&
         !msg.key.fromMe &&
         !bannedEntry &&
         (cfg.mode !== 'self' || isActivePairedUser) &&
         !isBotOwnAiEcho &&
         body.trim().length > 0
       ) {
-        const mentionCheck = await isBotExplicitlyMentioned(sock, msg, body);
-        if (mentionCheck.mentioned) {
-          const now = Date.now();
-          const lastJarvisAt = jarvisChatCooldown.get(chatId) || 0;
-          if (now - lastJarvisAt < 4000) {
-            return;
-          }
-          jarvisChatCooldown.set(chatId, now);
-          if (jarvisChatCooldown.size > 400) {
-            const oldest = jarvisChatCooldown.keys().next().value;
-            if (oldest) jarvisChatCooldown.delete(oldest);
-          }
+        const now = Date.now();
+        const lastJarvisAt = jarvisChatCooldown.get(chatId) || 0;
+        if (now - lastJarvisAt < 4000) {
+          return;
+        }
+        jarvisChatCooldown.set(chatId, now);
+        if (jarvisChatCooldown.size > 400) {
+          const oldest = jarvisChatCooldown.keys().next().value;
+          if (oldest) jarvisChatCooldown.delete(oldest);
+        }
 
-          if (!isGeminiConfigured()) {
-            if (now - lastMissingGeminiWarnAt >= 60_000) {
-              lastMissingGeminiWarnAt = now;
-              logger.warn('jarvis', `Jarvis is ON in ${chatId} but GEMINI_API_KEY is not configured.`);
-            }
-            return;
-          }
-
-          try {
-            const startedAt = Date.now();
-            if (cfg.humanDelayEnabled) {
-              void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
-            }
-
-            const promptWithoutMention = stripBotMentionFromText(body, mentionCheck.botJids);
-            const quotedMsg = extractQuotedMessage(msg);
-            const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
-            let imageBuffer: Buffer | undefined;
-            let imageMimeType: string | undefined;
-
-            if (
-              unwrappedMsg?.imageMessage &&
-              hasValidMediaPayload(unwrappedMsg) &&
-              !isViewOnceMediaMessage(msg.message)
-            ) {
-              try {
-                imageBuffer = await downloadMessageMedia(sock, msg);
-                imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
-              } catch {
-                // Fall back to text-only prompt if image download fails
-              }
-            } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
-              const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
-              if (innerQuoted?.imageMessage) {
-                try {
-                  imageBuffer = await downloadMessageMedia(sock, {
-                    key: msg.key,
-                    message: innerQuoted,
-                  });
-                  imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
-                } catch {
-                  // Fall back to text-only prompt if quoted image download fails
-                }
-              }
-            }
-
-            const recentHistory = isGroup ? getRecentChatMessages(chatId, 6) : [];
-            const priorHistory =
-              recentHistory.length > 1
-                ? recentHistory
-                    .slice(0, -1)
-                    .map((m) => `${m.senderName}: ${m.text}`)
-                    .join('\n')
-                : '';
-
-            const jarvisReply = await generateJarvisReply(promptWithoutMention, {
-              senderName: msg.pushName || 'Friend',
-              quotedText: quotedText || undefined,
-              recentContext: priorHistory || undefined,
-              imageBuffer,
-              imageMimeType,
-              isGroup,
-            });
-
-            // Synthesize real female voice via ElevenLabs (with Gemini female TTS fallback)
-            const voicePromise = synthesizeJarvisFemaleVoice(jarvisReply).catch((voiceErr) => {
-              logger.warn('jarvis', `Jarvis voice synthesis skipped: ${(voiceErr as Error).message}`);
-              return null;
-            });
-
-            const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
-            const elapsed = Date.now() - startedAt;
-            if (elapsed < targetDelay) {
-              await new Promise((r) => setTimeout(r, targetDelay - elapsed));
-            }
-
-            const mentionCandidate = isGroup
-              ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
-                senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
-                (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
-              : '';
-            const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
-            const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
-            const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const finalText =
-              isGroup && mentionHandle
-                ? new RegExp(`@${escapedHandle}\\b`).test(jarvisReply)
-                  ? jarvisReply
-                  : `@${mentionHandle} ${jarvisReply}`
-                : jarvisReply;
-
-            const sentText = await sendWithTimeout(
-              sock,
-              chatId,
-              {
-                text: finalText,
-                ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
-              },
-              { quoted: msg }
-            );
-            if (sentText?.key?.id) {
-              rememberAiBotSentMsgId(sentText.key.id);
-            }
-            if (isGroup) {
-              recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', finalText);
-            }
-
-            const voiceNote = await voicePromise;
-            if (voiceNote && voiceNote.buffer.length > 0) {
-              const sentVoice = await pacedSendMessage(
-                sock,
-                chatId,
-                {
-                  audio: voiceNote.buffer,
-                  mimetype: voiceNote.mimetype,
-                  ptt: true,
-                  ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
-                  ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
-                },
-                { quoted: msg }
-              );
-              if (sentVoice?.key?.id) {
-                markBotGeneratedVoiceMsgId(sentVoice.key.id);
-                rememberAiBotSentMsgId(sentVoice.key.id);
-              }
-              logger.cmd(
-                'jarvis',
-                `Replied to @mention in ${chatId} (text + ${voiceNote.provider} voice ${voiceNote.voiceId})`
-              );
-            } else {
-              logger.cmd('jarvis', `Replied to @mention in ${chatId} (text-only fallback)`);
-            }
-
-            if (cfg.humanDelayEnabled) {
-              void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
-            }
-          } catch (jarvisErr) {
-            logger.error('jarvis', `Jarvis mention-reply error: ${(jarvisErr as Error).message}`);
-            if (isTransportDisconnectError(jarvisErr)) {
-              onConnectionLost?.(jarvisErr);
-            }
+        if (!isGeminiConfigured()) {
+          if (now - lastMissingGeminiWarnAt >= 60_000) {
+            lastMissingGeminiWarnAt = now;
+            logger.warn('jarvis', `Jarvis is ON in ${chatId} but GEMINI_API_KEY is not configured.`);
           }
           return;
         }
+
+        try {
+          const startedAt = Date.now();
+          if (cfg.humanDelayEnabled) {
+            void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+          }
+
+          const botJids = await getBotJids(sock);
+          const promptClean = stripBotMentionFromText(body, botJids);
+          const quotedMsg = extractQuotedMessage(msg);
+          const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
+          let imageBuffer: Buffer | undefined;
+          let imageMimeType: string | undefined;
+
+          if (
+            unwrappedMsg?.imageMessage &&
+            hasValidMediaPayload(unwrappedMsg) &&
+            !isViewOnceMediaMessage(msg.message)
+          ) {
+            try {
+              imageBuffer = await downloadMessageMedia(sock, msg);
+              imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
+            } catch {
+              // Fall back to text-only prompt if image download fails
+            }
+          } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
+            const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
+            if (innerQuoted?.imageMessage) {
+              try {
+                imageBuffer = await downloadMessageMedia(sock, {
+                  key: msg.key,
+                  message: innerQuoted,
+                });
+                imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
+              } catch {
+                // Fall back to text-only prompt if quoted image download fails
+              }
+            }
+          }
+
+          const recentHistory = isGroup ? getRecentChatMessages(chatId, 6) : [];
+          const priorHistory =
+            recentHistory.length > 1
+              ? recentHistory
+                  .slice(0, -1)
+                  .map((m) => `${m.senderName}: ${m.text}`)
+                  .join('\n')
+              : '';
+
+          const jarvisReply = await generateJarvisReply(promptClean, {
+            senderName: msg.pushName || 'Friend',
+            quotedText: quotedText || undefined,
+            recentContext: priorHistory || undefined,
+            imageBuffer,
+            imageMimeType,
+            isGroup,
+          });
+
+          // Synthesize real female voice via ElevenLabs (with Gemini female TTS fallback)
+          const voicePromise = synthesizeJarvisFemaleVoice(jarvisReply).catch((voiceErr) => {
+            logger.warn('jarvis', `Jarvis voice synthesis skipped: ${(voiceErr as Error).message}`);
+            return null;
+          });
+
+          const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < targetDelay) {
+            await new Promise((r) => setTimeout(r, targetDelay - elapsed));
+          }
+
+          const mentionCandidate = isGroup
+            ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
+              senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
+              (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
+            : '';
+          const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
+          const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
+          const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const finalText =
+            isGroup && mentionHandle
+              ? new RegExp(`@${escapedHandle}\\b`).test(jarvisReply)
+                ? jarvisReply
+                : `@${mentionHandle} ${jarvisReply}`
+              : jarvisReply;
+
+          const sentText = await sendWithTimeout(
+            sock,
+            chatId,
+            {
+              text: finalText,
+              ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+            },
+            { quoted: msg }
+          );
+          if (sentText?.key?.id) {
+            rememberAiBotSentMsgId(sentText.key.id);
+          }
+          if (isGroup) {
+            recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', finalText);
+          }
+
+          const voiceNote = await voicePromise;
+          if (voiceNote && voiceNote.buffer.length > 0) {
+            const sentVoice = await pacedSendMessage(
+              sock,
+              chatId,
+              {
+                audio: voiceNote.buffer,
+                mimetype: voiceNote.mimetype,
+                ptt: true,
+                ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
+                ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
+              },
+              { quoted: msg }
+            );
+            if (sentVoice?.key?.id) {
+              markBotGeneratedVoiceMsgId(sentVoice.key.id);
+              rememberAiBotSentMsgId(sentVoice.key.id);
+            }
+            logger.cmd(
+              'jarvis',
+              `Replied to message in ${chatId} (text + ${voiceNote.provider} voice ${voiceNote.voiceId})`
+            );
+          } else {
+            logger.cmd('jarvis', `Replied to message in ${chatId} (text-only fallback)`);
+          }
+
+          if (cfg.humanDelayEnabled) {
+            void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+          }
+        } catch (jarvisErr) {
+          logger.error('jarvis', `Jarvis auto-reply error: ${(jarvisErr as Error).message}`);
+          if (isTransportDisconnectError(jarvisErr)) {
+            onConnectionLost?.(jarvisErr);
+          }
+        }
+        return;
       }
 
       const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;

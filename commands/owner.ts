@@ -1269,7 +1269,7 @@ export const ownerCommands: BotCommand[] = [
     aliases: ['jarvisai', 'femaleai'],
     category: 'owner',
     ownerOnly: true,
-    description: 'Jarvis Female AI mention-reply (Gemini text + ElevenLabs real female voice note) ko ON/OFF kare',
+    description: 'Jarvis Female AI (Pakistani Urdu text + real female voice note on every incoming message) ko ON/OFF kare',
     usage: 'jarvis <on|off|status>',
     execute: async (ctx) => {
       if (!ctx.isActivePairedUser) {
@@ -1289,26 +1289,28 @@ export const ownerCommands: BotCommand[] = [
         const msg = enabled
           ? [
               `🎙️ *Jarvis Female AI turned ON*`,
-              `• Trigger: Tag/mention the bot (@bot) in any group or chat`,
+              `• Trigger: Every incoming message in groups & chats (ignores bot echoes & dot commands)`,
+              `• Language: Pakistani Urdu (Roman Urdu / Urdu script)`,
               `• Text Engine: ${summary.geminiReady ? 'Gemini AI Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
               `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Gemini Female Voice Fallback' : '⚠️ Missing Voice API Key'}`,
-              `• Output: Conversational text reply + realistic female WhatsApp voice note`,
+              `• Output: Pakistani Urdu text reply + realistic female WhatsApp voice note`,
             ].join('\n')
-          : `🎙️ *Jarvis Female AI turned OFF*\nBot mention auto-replies and female voice notes are now paused (persisted in database).`;
+          : `🎙️ *Jarvis Female AI turned OFF*\nJarvis auto-replies and female voice notes are now paused (persisted in database).`;
         await ctx.reply(msg);
         return msg;
       }
 
       const msg = [
-        `🎙️ *Jarvis Female AI Mention-Reply*`,
+        `🎙️ *Jarvis Female AI (Pakistani Urdu)*`,
         `• Status: *${cfg.jarvisEnabled ? 'ON' : 'OFF'}*`,
+        `• Trigger: Every incoming message (no @mention required)`,
         `• Gemini AI Key: ${summary.geminiReady ? '✅ Configured' : '❌ Not Set'}`,
         `• ElevenLabs Key: ${summary.elevenLabsReady ? `✅ Configured (\`${summary.elevenLabsPreview}\`)` : '❌ Not Set (Gemini TTS fallback)'}`,
         `• Female Voice ID: \`${summary.voiceId}\``,
         '',
         `Usage:`,
-        `• \`${ctx.prefix}jarvis on\` — Enable Jarvis mention replies + female voice notes`,
-        `• \`${ctx.prefix}jarvis off\` — Disable Jarvis mention replies`,
+        `• \`${ctx.prefix}jarvis on\` — Enable Jarvis Pakistani Urdu replies + female voice notes`,
+        `• \`${ctx.prefix}jarvis off\` — Disable Jarvis auto-replies`,
       ].join('\n');
       await ctx.reply(msg);
       return msg;
