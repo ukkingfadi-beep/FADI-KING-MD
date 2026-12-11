@@ -1,0 +1,355 @@
+import { GoogleGenAI } from '@google/genai';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import { isGeminiConfigured, resolveGeminiApiKey, synthesizePakistaniFemaleTts } from './geminiService.ts';
+import {
+  extractContextInfo,
+  getBotJids,
+  isLidUser,
+  jidUserPart,
+  normalizeBareJid,
+} from './jidHelper.ts';
+import { logger } from './logger.ts';
+import { convertAudioPartsToWhatsAppVoice, isFfmpegAvailable } from './mediaHelper.ts';
+import { maskApiKeyPreview, resolveElevenLabsApiKey } from './voiceChanger.ts';
+
+export const DEFAULT_JARVIS_FEMALE_VOICE_ID = 'EXAVITQu4vr4xnSDxMaL'; // Sarah / Aria (Real Female Voice)
+
+export function resolveJarvisVoiceId(): string {
+  const candidates = [
+    process.env.ELEVENLABS_VOICE_ID,
+    process.env.ELEVENLABS_FEMALE_VOICE_ID,
+  ];
+  for (const raw of candidates) {
+    const clean = String(raw || '').trim();
+    if (
+      clean &&
+      clean !== 'YOUR_VOICE_ID' &&
+      !clean.startsWith('MY_') &&
+      /^[A-Za-z0-9_-]{10,60}$/.test(clean)
+    ) {
+      return clean;
+    }
+  }
+  return DEFAULT_JARVIS_FEMALE_VOICE_ID;
+}
+
+export function getJarvisStatusSummary(): {
+  geminiReady: boolean;
+  elevenLabsReady: boolean;
+  voiceId: string;
+  elevenLabsPreview: string;
+} {
+  const elKey = resolveElevenLabsApiKey();
+  return {
+    geminiReady: isGeminiConfigured(),
+    elevenLabsReady: Boolean(elKey),
+    voiceId: resolveJarvisVoiceId(),
+    elevenLabsPreview: elKey ? maskApiKeyPreview(elKey) : 'Not Set',
+  };
+}
+
+export async function isBotExplicitlyMentioned(
+  sock: WASocket,
+  msg: WAMessage,
+  body: string
+): Promise<{ mentioned: boolean; botJids: string[] }> {
+  const botJids = await getBotJids(sock);
+  if (botJids.length === 0) {
+    return { mentioned: false, botJids: [] };
+  }
+
+  const botBareSet = new Set(botJids.map((j) => normalizeBareJid(j).toLowerCase()).filter(Boolean));
+  const botUserSet = new Set(botJids.map((j) => jidUserPart(j).toLowerCase()).filter(Boolean));
+
+  const ctxInfo = extractContextInfo(msg.message);
+  const mentionedList = Array.isArray(ctxInfo?.mentionedJid) ? ctxInfo.mentionedJid : [];
+
+  for (const rawMention of mentionedList) {
+    const bare = normalizeBareJid(rawMention).toLowerCase();
+    if (!bare) continue;
+    if (botBareSet.has(bare)) {
+      return { mentioned: true, botJids };
+    }
+    const userPart = jidUserPart(bare).toLowerCase();
+    if (userPart && botUserSet.has(userPart)) {
+      return { mentioned: true, botJids };
+    }
+    if (isLidUser(bare) && sock.signalRepository?.lidMapping?.getPNForLID) {
+      try {
+        const pn = await sock.signalRepository.lidMapping.getPNForLID(bare);
+        const normPn = normalizeBareJid(pn).toLowerCase();
+        const pnUser = jidUserPart(normPn).toLowerCase();
+        if ((normPn && botBareSet.has(normPn)) || (pnUser && botUserSet.has(pnUser))) {
+          return { mentioned: true, botJids };
+        }
+      } catch {
+        // Ignore missing LID mapping
+      }
+    }
+  }
+
+  // Fallback for WhatsApp clients/forwards that preserve @<botNumber> in text without mentionedJid
+  if (body) {
+    for (const userPart of botUserSet) {
+      if (!userPart || userPart.length < 6) continue;
+      const escaped = userPart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?:^|\\s)@${escaped}(?=\\s|$|[,.:;!?])`, 'i');
+      if (regex.test(body)) {
+        return { mentioned: true, botJids };
+      }
+    }
+  }
+
+  return { mentioned: false, botJids };
+}
+
+export function stripBotMentionFromText(body: string, botJids: string[]): string {
+  let cleaned = String(body || '').trim();
+  if (!cleaned) return '';
+
+  const userParts = Array.from(
+    new Set(botJids.map((j) => jidUserPart(j)).filter((u) => Boolean(u && u.length >= 5)))
+  );
+  for (const user of userParts) {
+    const escaped = user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cleaned = cleaned.replace(new RegExp(`@${escaped}\\b`, 'gi'), ' ');
+  }
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
+export interface JarvisReplyOptions {
+  senderName?: string;
+  quotedText?: string;
+  recentContext?: string;
+  imageBuffer?: Buffer;
+  imageMimeType?: string;
+  isGroup?: boolean;
+}
+
+export async function generateJarvisReply(
+  userMessage: string,
+  opts: JarvisReplyOptions = {}
+): Promise<string> {
+  const apiKey = resolveGeminiApiKey();
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const senderName = (opts.senderName || 'Friend').trim() || 'Friend';
+  const prompt = userMessage.trim().slice(0, 2200);
+
+  const contextSections: string[] = [];
+  if (opts.recentContext?.trim()) {
+    contextSections.push(`Recent chat context:\n${opts.recentContext.trim().slice(0, 1200)}`);
+  }
+  if (opts.quotedText?.trim()) {
+    contextSections.push(`Quoted message:\n"${opts.quotedText.trim().slice(0, 700)}"`);
+  }
+  contextSections.push(
+    prompt
+      ? `${senderName} mentioned you and said: ${prompt}`
+      : opts.imageBuffer
+        ? `${senderName} mentioned you with an image. Explain or respond helpfully.`
+        : `${senderName} tagged/mentioned you directly. Greet them warmly and ask how you can help.`
+  );
+
+  const parts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [];
+  if (opts.imageBuffer && opts.imageBuffer.length > 0) {
+    parts.push({
+      inlineData: {
+        mimeType: opts.imageMimeType || 'image/jpeg',
+        data: opts.imageBuffer.toString('base64'),
+      },
+    });
+  }
+  parts.push({ text: contextSections.join('\n\n') });
+
+  const systemInstruction = [
+    'You are Jarvis, a warm, intelligent, witty female AI assistant on WhatsApp.',
+    'Keep every reply natural, helpful, and concise (usually 1-3 clear conversational sentences, max ~75 words unless step-by-step help is needed) so it both reads smoothly on WhatsApp and sounds realistic when spoken aloud as a female voice note.',
+    'Always reply in the exact same language and script as the user (e.g., Roman Urdu if they write in Roman Urdu, Urdu script for Urdu, or English for English).',
+    'Avoid heavy markdown, tables, excessive emojis, or raw URLs in the reply text. Acknowledge naturally that you are Jarvis AI when asked.',
+  ].join(' ');
+
+  const callModel = async (model: string) =>
+    ai.models.generateContent({
+      model,
+      contents: [{ role: 'user', parts }],
+      config: { systemInstruction },
+    });
+
+  let response;
+  try {
+    response = await callModel('gemini-4-hydrogen');
+  } catch (primaryErr) {
+    const primaryMsg = String((primaryErr as Error)?.message || primaryErr || '');
+    logger.warn('jarvis', `Primary Gemini call failed (${primaryMsg}); trying lite fallback`);
+    try {
+      response = await callModel('gemini-3.5-flash-lite');
+    } catch (fallbackErr) {
+      const msg = String((fallbackErr as Error)?.message || fallbackErr || '');
+      if (/503|429|UNAVAILABLE|high demand|overloaded|timed out/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 1500));
+        response = await callModel('gemini-3.5-flash-lite');
+      } else {
+        throw fallbackErr;
+      }
+    }
+  }
+
+  const text = (response.text || '').trim();
+  if (!text) {
+    throw new Error('Gemini returned an empty reply for Jarvis.');
+  }
+  return text;
+}
+
+function cleanTextForFemaleSpeech(rawText: string): string {
+  return rawText
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/[*_`~#>]/g, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 560);
+}
+
+export interface JarvisVoiceResult {
+  buffer: Buffer;
+  mimetype: string;
+  ptt: boolean;
+  seconds?: number;
+  waveform?: Uint8Array;
+  provider: 'elevenlabs' | 'gemini';
+  voiceId: string;
+}
+
+async function callElevenLabsTtsApi(
+  speechText: string,
+  voiceId: string,
+  apiKey: string
+): Promise<Response> {
+  const endpoint = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`;
+  return fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'xi-api-key': apiKey,
+      'Content-Type': 'application/json',
+      Accept: 'audio/mpeg',
+    },
+    body: JSON.stringify({
+      text: speechText,
+      model_id: 'eleven_multilingual_v2',
+      voice_settings: {
+        stability: 0.45,
+        similarity_boost: 0.85,
+        style: 0.35,
+        use_speaker_boost: true,
+      },
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+}
+
+export async function synthesizeJarvisFemaleVoice(
+  replyText: string
+): Promise<JarvisVoiceResult | null> {
+  const speechText = cleanTextForFemaleSpeech(replyText);
+  if (!speechText) return null;
+
+  const elevenKey = resolveElevenLabsApiKey();
+  const preferredVoiceId = resolveJarvisVoiceId();
+
+  let rawAudioBuffer: Buffer | null = null;
+  let audioExt: 'mp3' | 'wav' = 'mp3';
+  let usedProvider: 'elevenlabs' | 'gemini' = 'elevenlabs';
+  let usedVoiceId = preferredVoiceId;
+
+  if (elevenKey) {
+    try {
+      let res = await callElevenLabsTtsApi(speechText, preferredVoiceId, elevenKey);
+      if (
+        (res.status === 402 || res.status === 404) &&
+        preferredVoiceId !== DEFAULT_JARVIS_FEMALE_VOICE_ID
+      ) {
+        logger.warn(
+          'jarvis',
+          `ElevenLabs voice ${preferredVoiceId} returned HTTP ${res.status}; retrying with premade female voice ${DEFAULT_JARVIS_FEMALE_VOICE_ID}`
+        );
+        usedVoiceId = DEFAULT_JARVIS_FEMALE_VOICE_ID;
+        res = await callElevenLabsTtsApi(speechText, DEFAULT_JARVIS_FEMALE_VOICE_ID, elevenKey);
+      }
+
+      if (res.status === 429) {
+        logger.warn('jarvis', 'ElevenLabs TTS rate limit hit (HTTP 429); falling back cleanly.');
+      } else if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        logger.warn(
+          'jarvis',
+          `ElevenLabs TTS returned HTTP ${res.status}: ${errBody.slice(0, 180) || res.statusText}`
+        );
+      } else {
+        const arr = await res.arrayBuffer();
+        const buf = Buffer.from(arr);
+        if (buf.length > 0) {
+          rawAudioBuffer = buf;
+          audioExt = 'mp3';
+          usedProvider = 'elevenlabs';
+        }
+      }
+    } catch (elErr) {
+      logger.warn('jarvis', `ElevenLabs TTS request failed: ${(elErr as Error).message}`);
+    }
+  }
+
+  // Fallback to Gemini realistic female TTS if ElevenLabs failed or key is missing
+  if (!rawAudioBuffer && isGeminiConfigured()) {
+    try {
+      const wavBuf = await synthesizePakistaniFemaleTts(speechText);
+      if (wavBuf.length > 0) {
+        rawAudioBuffer = wavBuf;
+        audioExt = 'wav';
+        usedProvider = 'gemini';
+        usedVoiceId = 'Kore';
+      }
+    } catch (gemTtsErr) {
+      logger.warn('jarvis', `Gemini female TTS fallback failed: ${(gemTtsErr as Error).message}`);
+    }
+  }
+
+  if (!rawAudioBuffer) {
+    return null;
+  }
+
+  try {
+    if (await isFfmpegAvailable()) {
+      const voice = await convertAudioPartsToWhatsAppVoice([rawAudioBuffer], audioExt);
+      return {
+        buffer: voice.buffer,
+        mimetype: 'audio/ogg; codecs=opus',
+        ptt: true,
+        seconds: voice.seconds,
+        waveform: voice.waveform,
+        provider: usedProvider,
+        voiceId: usedVoiceId,
+      };
+    }
+  } catch (ffmpegErr) {
+    logger.warn('jarvis', `FFmpeg OGG/Opus encode failed, sending raw audio: ${(ffmpegErr as Error).message}`);
+  }
+
+  return {
+    buffer: rawAudioBuffer,
+    mimetype: audioExt === 'mp3' ? 'audio/mpeg' : 'audio/wav',
+    ptt: true,
+    provider: usedProvider,
+    voiceId: usedVoiceId,
+  };
+}

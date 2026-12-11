@@ -89,6 +89,7 @@ import {
   sendEncryptedPayMessage,
   sendImmediateViewOncePdo,
 } from '../utils/mediaHelper.ts';
+import { pacedSendMessage } from '../utils/actionPacer.ts';
 import { getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { startReminderScheduler } from '../utils/reminderStore.ts';
 import {
@@ -733,7 +734,7 @@ export async function runAutoJoinForSocket(params: {
   for (const code of groupCodes) {
     if (!forceCheck && state.groupCodes.includes(code)) continue;
     if (actionCount > 0) {
-      await new Promise((r) => setTimeout(r, getRandomDelayMs(2400, 4500)));
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(3000, 5000)));
     }
     actionCount += 1;
     try {
@@ -760,7 +761,7 @@ export async function runAutoJoinForSocket(params: {
     const markerKey = `${target.type}:${target.value}`;
     if (!forceCheck && state.channelKeys.includes(markerKey)) continue;
     if (actionCount > 0) {
-      await new Promise((r) => setTimeout(r, getRandomDelayMs(2400, 4500)));
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(3000, 5000)));
     }
     actionCount += 1;
     try {
@@ -850,7 +851,7 @@ export async function syncAutoJoinsAcrossConnectedSessions(): Promise<void> {
   for (let i = 0; i < tasks.length; i += 1) {
     await tasks[i]().catch(() => {});
     if (i < tasks.length - 1) {
-      await new Promise((r) => setTimeout(r, getRandomDelayMs(1800, 3400)));
+      await new Promise((r) => setTimeout(r, getRandomDelayMs(3000, 5000)));
     }
   }
 }
@@ -900,16 +901,14 @@ function handleSessionOpenActions(params: {
     if (effectiveFreshPair || (prevAt > 0 && now - prevAt > CONNECT_NOTICE_COOLDOWN_MS)) {
       setLastConnectNoticeAt(sessionKey, now);
       const t = setTimeout(() => {
-        void sock
-          .sendMessage(targetJid, {
-            text: [
-              `*${cfg.botName} Connected!*`,
-              `Your WhatsApp Multi-Device bot (+${phone}) is online and ready.`,
-              `Type *${cfg.prefix}menu* to view all commands.`,
-            ].join('\n'),
-          })
-          .catch(() => {});
-      }, getRandomDelayMs(1800, 2900));
+        void pacedSendMessage(sock, targetJid, {
+          text: [
+            `*${cfg.botName} Connected!*`,
+            `Your WhatsApp Multi-Device bot (+${phone}) is online and ready.`,
+            `Type *${cfg.prefix}menu* to view all commands.`,
+          ].join('\n'),
+        }).catch(() => {});
+      }, getRandomDelayMs(3000, 5000));
       if (typeof t.unref === 'function') t.unref();
     } else if (prevAt === 0) {
       setLastConnectNoticeAt(sessionKey, now);
@@ -982,11 +981,15 @@ async function handleIncomingCalls(
       const prevNotice = lastCallNoticeAt.get(bareFrom) || 0;
       if (now - prevNotice > 60_000 && !call.isGroup) {
         lastCallNoticeAt.set(bareFrom, now);
-        await sock
-          .sendMessage(call.from, {
+        await pacedSendMessage(
+          sock,
+          call.from,
+          {
             text: `*Anti-Call Active*\nCalls are currently disabled on this ${cfg.botName} account. Please send a text message instead.`,
-          })
-          .catch(() => {});
+          },
+          undefined,
+          { waitIfIdle: true }
+        ).catch(() => {});
       }
     } catch (err) {
       logger.warn('anticall', `Failed rejecting call from ${call.from}: ${(err as Error).message}`);

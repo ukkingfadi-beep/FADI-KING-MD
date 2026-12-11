@@ -3,6 +3,7 @@ import { vipCommands } from './vip.ts';
 import { groupCommands } from './group.ts';
 import { mediaCommands } from './media.ts';
 import { ownerCommands } from './owner.ts';
+import { publicPackCommands } from './publicPack.ts';
 import type { BotCommand } from './types.ts';
 
 const PUBLIC_COMMAND_NAMES = new Set([
@@ -43,6 +44,28 @@ const PUBLIC_COMMAND_NAMES = new Set([
   'pinterest',
   'tiktok',
   'ig',
+  // 21 newly added public commands
+  'quran',
+  'namaz',
+  'dua',
+  'removebg',
+  'hd',
+  'ttp',
+  'take',
+  'blur',
+  'apk',
+  'google',
+  'img',
+  'wiki',
+  'spotifysong',
+  'hack',
+  'couple',
+  'dare',
+  'tts2',
+  'igstalk',
+  'ttstalk',
+  'truecaller',
+  'emojimix',
 ]);
 
 const allCommands: BotCommand[] = [
@@ -51,6 +74,7 @@ const allCommands: BotCommand[] = [
   ...groupCommands,
   ...mediaCommands,
   ...ownerCommands,
+  ...publicPackCommands,
 ];
 
 const commandMap = new Map<string, BotCommand>();

@@ -4,6 +4,12 @@ import { findCommand } from '../commands/index.ts';
 import type { CommandContext } from '../commands/types.ts';
 import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
 import {
+  generateJarvisReply,
+  isBotExplicitlyMentioned,
+  stripBotMentionFromText,
+  synthesizeJarvisFemaleVoice,
+} from '../utils/jarvisService.ts';
+import {
   extractBodyText,
   extractContextInfo,
   getBotJids,
@@ -24,6 +30,13 @@ import {
 } from '../utils/mediaHelper.ts';
 import { inspectAndMitigateThreat } from '../utils/crashGuard.ts';
 import { getRecentChatMessages, recordChatMessage } from '../utils/chatHistoryStore.ts';
+import {
+  getMandatoryPaceDelayMs,
+  pacedGroupParticipantsUpdate,
+  pacedRelayMessage,
+  pacedSendMessage,
+  runPacedReceiptAction,
+} from '../utils/actionPacer.ts';
 import { commandRateLimiter, getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { formatDurationHuman } from '../utils/reminderStore.ts';
 import { vipStore } from '../utils/vipStore.ts';
@@ -184,6 +197,7 @@ const afkNoticeCooldown = new Map<string, number>();
 const bannedNoticeCooldown = new Map<string, number>();
 const ownerDeniedNoticeCooldown = new Map<string, number>();
 const autoReactChatCooldown = new Map<string, number>();
+const jarvisChatCooldown = new Map<string, number>();
 let lastMissingGeminiWarnAt = 0;
 
 function rememberAiBotSentMsgId(id: string | undefined | null): void {
@@ -249,20 +263,20 @@ async function notifyIfMentionedAfk(
 
     const mentionJid = afkEntry.jid || `${afkEntry.number}@s.whatsapp.net`;
     const awayDur = formatDurationHuman(Math.max(1000, now - afkEntry.since));
-    await sock
-      .sendMessage(
-        chatId,
-        {
-          text: [
-            `💤 *@${afkEntry.number} is currently AFK*`,
-            `• Reason: ${afkEntry.reason || 'Away from keyboard'}`,
-            `• Away for: ${awayDur}`,
-          ].join('\n'),
-          mentions: [mentionJid],
-        },
-        { quoted: msg }
-      )
-      .catch(() => {});
+    await pacedSendMessage(
+      sock,
+      chatId,
+      {
+        text: [
+          `💤 *@${afkEntry.number} is currently AFK*`,
+          `• Reason: ${afkEntry.reason || 'Away from keyboard'}`,
+          `• Away for: ${awayDur}`,
+        ].join('\n'),
+        mentions: [mentionJid],
+      },
+      { quoted: msg },
+      { waitIfIdle: true }
+    ).catch(() => {});
     break;
   }
 }
@@ -294,28 +308,7 @@ async function sendWithTimeout(
   content: Parameters<WASocket['sendMessage']>[1],
   options?: Parameters<WASocket['sendMessage']>[2]
 ) {
-  const isObj = Boolean(content && typeof content === 'object');
-  const obj = (isObj ? content : {}) as Record<string, unknown>;
-  const isLargeMedia = 'video' in obj || 'document' in obj || 'audio' in obj;
-  const isAnyMedia = isLargeMedia || 'image' in obj || 'sticker' in obj;
-  const timeoutMs = isLargeMedia ? 45_000 : 22_000;
-  const mergedOptions =
-    isAnyMedia && (!options || options.mediaUploadTimeoutMs === undefined)
-      ? { ...(options || {}), mediaUploadTimeoutMs: isLargeMedia ? 30_000 : 10_000 }
-      : options;
-
-  let timer: NodeJS.Timeout | undefined;
-  return Promise.race([
-    targetSock.sendMessage(targetJid, content, mergedOptions),
-    new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`WhatsApp sendMessage timed out after ${timeoutMs}ms`)),
-        timeoutMs
-      );
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+  return pacedSendMessage(targetSock, targetJid, content, options);
 }
 
 function markProcessed(id: string | undefined | null, sessionKey = 'main'): boolean {
@@ -391,8 +384,8 @@ export async function handleIncomingMessage(
       if (cfg.autoStatusSeen && !msg.key.fromMe && msg.key.id) {
         const statusKey = msg.key;
         const t = setTimeout(() => {
-          void sock.readMessages([statusKey]).catch(() => {});
-        }, getRandomDelayMs(950, 2300));
+          void runPacedReceiptAction(sock, () => sock.readMessages([statusKey])).catch(() => {});
+        }, getRandomDelayMs(1500, 3200));
         t.unref?.();
       }
       return;
@@ -414,8 +407,8 @@ export async function handleIncomingMessage(
     if (cfg.autoReadMessages && msg.key.id && !msg.key.fromMe) {
       const readKey = msg.key;
       const readTimer = setTimeout(() => {
-        void sock.readMessages([readKey]).catch(() => {});
-      }, getRandomDelayMs(900, 2200));
+        void runPacedReceiptAction(sock, () => sock.readMessages([readKey])).catch(() => {});
+      }, getRandomDelayMs(1400, 3000));
       readTimer.unref?.();
     }
 
@@ -535,7 +528,7 @@ export async function handleIncomingMessage(
     ) {
       const now = Date.now();
       const lastReactAt = autoReactChatCooldown.get(chatId) || 0;
-      if (now - lastReactAt >= 3500) {
+      if (now - lastReactAt >= 4500) {
         autoReactChatCooldown.set(chatId, now);
         if (autoReactChatCooldown.size > 500) {
           const oldest = autoReactChatCooldown.keys().next().value;
@@ -544,15 +537,19 @@ export async function handleIncomingMessage(
         const emoji = pickContextAutoReactEmoji(msg, body);
         const reactKey = msg.key;
         const reactTimer = setTimeout(() => {
-          void sock
-            .sendMessage(chatId, {
+          void pacedSendMessage(
+            sock,
+            chatId,
+            {
               react: {
                 text: emoji,
                 key: reactKey,
               },
-            })
-            .catch(() => {});
-        }, getRandomDelayMs(1100, 2600));
+            },
+            undefined,
+            { showPresence: false, passive: true }
+          ).catch(() => {});
+        }, getRandomDelayMs(3000, 5000));
         reactTimer.unref?.();
       }
     }
@@ -610,7 +607,13 @@ export async function handleIncomingMessage(
         if ((shouldAutoConvertOutgoing || shouldTriggerExplicitly) && tryLockVoiceChgMsg(incomingMsgId)) {
           try {
             if (msg.key.id) {
-              void sock.sendMessage(chatId, { react: { text: '🎙️', key: msg.key } }).catch(() => {});
+              void pacedSendMessage(
+                sock,
+                chatId,
+                { react: { text: '🎙️', key: msg.key } },
+                undefined,
+                { showPresence: false, passive: true }
+              ).catch(() => {});
             }
             const sourceAudioBuf = await downloadMessageMedia(sock, msg);
             const selectedPreset = oneShot.preset || vcStatus.effectivePreset;
@@ -621,7 +624,8 @@ export async function handleIncomingMessage(
               explicitPresetRequested: Boolean(oneShot.preset),
             });
             markVoiceChgSourceReplyHandled(incomingMsgId);
-            const sent = await sock.sendMessage(
+            const sent = await pacedSendMessage(
+              sock,
               chatId,
               {
                 audio: converted.buffer,
@@ -636,7 +640,13 @@ export async function handleIncomingMessage(
               markBotGeneratedVoiceMsgId(sent.key.id);
             }
             if (msg.key.id) {
-              void sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+              void pacedSendMessage(
+                sock,
+                chatId,
+                { react: { text: '✅', key: msg.key } },
+                undefined,
+                { showPresence: false, passive: true }
+              ).catch(() => {});
             }
             logger.cmd(
               'voicechg',
@@ -646,15 +656,20 @@ export async function handleIncomingMessage(
           } catch (vcErr) {
             logger.error('voicechg', `Voice conversion failed: ${(vcErr as Error).message}`);
             if (msg.key.id) {
-              void sock.sendMessage(chatId, { react: { text: '❌', key: msg.key } }).catch(() => {});
-            }
-            await sock
-              .sendMessage(
+              void pacedSendMessage(
+                sock,
                 chatId,
-                { text: `🎙️ Voice conversion failed: ${(vcErr as Error).message}` },
-                { quoted: msg }
-              )
-              .catch(() => {});
+                { react: { text: '❌', key: msg.key } },
+                undefined,
+                { showPresence: false, passive: true }
+              ).catch(() => {});
+            }
+            await pacedSendMessage(
+              sock,
+              chatId,
+              { text: `🎙️ Voice conversion failed: ${(vcErr as Error).message}` },
+              { quoted: msg }
+            ).catch(() => {});
             return;
           } finally {
             releaseVoiceChgMsg(incomingMsgId);
@@ -689,15 +704,14 @@ export async function handleIncomingMessage(
         const isOwnBotInbox = Boolean(ownBotPhone && chatPhone === ownBotPhone);
         if (isOwnBotInbox && !body.startsWith('*Protected Open-GC') && !body.startsWith('Delivered to ')) {
           const result = await dispatchOpenGcProtectedPost(sock, body);
-          await sock
-            .sendMessage(
-              chatId,
-              {
-                text: `Delivered to *${result.sent}/${result.totalOpen}* Open Group(s) with Anti-Delete Lock.`,
-              },
-              { quoted: msg }
-            )
-            .catch(() => {});
+          await pacedSendMessage(
+            sock,
+            chatId,
+            {
+              text: `Delivered to *${result.sent}/${result.totalOpen}* Open Group(s) with Anti-Delete Lock.`,
+            },
+            { quoted: msg }
+          ).catch(() => {});
           return;
         }
       }
@@ -707,13 +721,183 @@ export async function handleIncomingMessage(
       // - In Private DMs/IB: reply when global cfg.aiEnabled is ON.
       const msgId = msg.key.id || '';
       const isBotOwnAiEcho =
-        (msgId && aiBotSentMsgIds.has(msgId)) ||
+        (msgId && (aiBotSentMsgIds.has(msgId) || isBotGeneratedVoiceMsgId(msgId))) ||
+        body.startsWith('🎙️ *Jarvis Female AI') ||
         body.startsWith('🤖 *Group AI Auto-Reply') ||
         body.startsWith('🤖 *Group AI:') ||
         body.startsWith('🤖 *DM AI') ||
         body.startsWith('Command error (') ||
         body.startsWith('Access Denied:') ||
         body.startsWith('Group Admin or Owner');
+
+      // Jarvis Female AI: when ON, trigger ONLY when the bot is explicitly mentioned (@bot)
+      if (
+        cfg.jarvisEnabled &&
+        !msg.key.fromMe &&
+        !bannedEntry &&
+        (cfg.mode !== 'self' || isActivePairedUser) &&
+        !isBotOwnAiEcho &&
+        body.trim().length > 0
+      ) {
+        const mentionCheck = await isBotExplicitlyMentioned(sock, msg, body);
+        if (mentionCheck.mentioned) {
+          const now = Date.now();
+          const lastJarvisAt = jarvisChatCooldown.get(chatId) || 0;
+          if (now - lastJarvisAt < 4000) {
+            return;
+          }
+          jarvisChatCooldown.set(chatId, now);
+          if (jarvisChatCooldown.size > 400) {
+            const oldest = jarvisChatCooldown.keys().next().value;
+            if (oldest) jarvisChatCooldown.delete(oldest);
+          }
+
+          if (!isGeminiConfigured()) {
+            if (now - lastMissingGeminiWarnAt >= 60_000) {
+              lastMissingGeminiWarnAt = now;
+              logger.warn('jarvis', `Jarvis is ON in ${chatId} but GEMINI_API_KEY is not configured.`);
+            }
+            return;
+          }
+
+          try {
+            const startedAt = Date.now();
+            if (cfg.humanDelayEnabled) {
+              void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+            }
+
+            const promptWithoutMention = stripBotMentionFromText(body, mentionCheck.botJids);
+            const quotedMsg = extractQuotedMessage(msg);
+            const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
+            let imageBuffer: Buffer | undefined;
+            let imageMimeType: string | undefined;
+
+            if (
+              unwrappedMsg?.imageMessage &&
+              hasValidMediaPayload(unwrappedMsg) &&
+              !isViewOnceMediaMessage(msg.message)
+            ) {
+              try {
+                imageBuffer = await downloadMessageMedia(sock, msg);
+                imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
+              } catch {
+                // Fall back to text-only prompt if image download fails
+              }
+            } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
+              const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
+              if (innerQuoted?.imageMessage) {
+                try {
+                  imageBuffer = await downloadMessageMedia(sock, {
+                    key: msg.key,
+                    message: innerQuoted,
+                  });
+                  imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
+                } catch {
+                  // Fall back to text-only prompt if quoted image download fails
+                }
+              }
+            }
+
+            const recentHistory = isGroup ? getRecentChatMessages(chatId, 6) : [];
+            const priorHistory =
+              recentHistory.length > 1
+                ? recentHistory
+                    .slice(0, -1)
+                    .map((m) => `${m.senderName}: ${m.text}`)
+                    .join('\n')
+                : '';
+
+            const jarvisReply = await generateJarvisReply(promptWithoutMention, {
+              senderName: msg.pushName || 'Friend',
+              quotedText: quotedText || undefined,
+              recentContext: priorHistory || undefined,
+              imageBuffer,
+              imageMimeType,
+              isGroup,
+            });
+
+            // Synthesize real female voice via ElevenLabs (with Gemini female TTS fallback)
+            const voicePromise = synthesizeJarvisFemaleVoice(jarvisReply).catch((voiceErr) => {
+              logger.warn('jarvis', `Jarvis voice synthesis skipped: ${(voiceErr as Error).message}`);
+              return null;
+            });
+
+            const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
+            const elapsed = Date.now() - startedAt;
+            if (elapsed < targetDelay) {
+              await new Promise((r) => setTimeout(r, targetDelay - elapsed));
+            }
+
+            const mentionCandidate = isGroup
+              ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
+                senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
+                (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
+              : '';
+            const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
+            const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
+            const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const finalText =
+              isGroup && mentionHandle
+                ? new RegExp(`@${escapedHandle}\\b`).test(jarvisReply)
+                  ? jarvisReply
+                  : `@${mentionHandle} ${jarvisReply}`
+                : jarvisReply;
+
+            const sentText = await sendWithTimeout(
+              sock,
+              chatId,
+              {
+                text: finalText,
+                ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+              },
+              { quoted: msg }
+            );
+            if (sentText?.key?.id) {
+              rememberAiBotSentMsgId(sentText.key.id);
+            }
+            if (isGroup) {
+              recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', finalText);
+            }
+
+            const voiceNote = await voicePromise;
+            if (voiceNote && voiceNote.buffer.length > 0) {
+              const sentVoice = await pacedSendMessage(
+                sock,
+                chatId,
+                {
+                  audio: voiceNote.buffer,
+                  mimetype: voiceNote.mimetype,
+                  ptt: true,
+                  ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
+                  ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
+                },
+                { quoted: msg }
+              );
+              if (sentVoice?.key?.id) {
+                markBotGeneratedVoiceMsgId(sentVoice.key.id);
+                rememberAiBotSentMsgId(sentVoice.key.id);
+              }
+              logger.cmd(
+                'jarvis',
+                `Replied to @mention in ${chatId} (text + ${voiceNote.provider} voice ${voiceNote.voiceId})`
+              );
+            } else {
+              logger.cmd('jarvis', `Replied to @mention in ${chatId} (text-only fallback)`);
+            }
+
+            if (cfg.humanDelayEnabled) {
+              void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+            }
+          } catch (jarvisErr) {
+            logger.error('jarvis', `Jarvis mention-reply error: ${(jarvisErr as Error).message}`);
+            if (isTransportDisconnectError(jarvisErr)) {
+              onConnectionLost?.(jarvisErr);
+            }
+          }
+          return;
+        }
+      }
+
       const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;
       const shouldReplyWithAi = isGroup
         ? Boolean(groupCfg?.aiEnabled) && !bannedEntry && !isBotOwnAiEcho
@@ -788,14 +972,10 @@ export async function handleIncomingMessage(
             isAutoReply: true,
           });
 
-          if (cfg.humanDelayEnabled) {
-            const safeMin = Math.min(4500, Math.max(1000, Number(cfg.humanDelayMinMs) || 2200));
-            const safeMax = Math.min(6000, Math.max(safeMin + 300, Number(cfg.humanDelayMaxMs) || 6000));
-            const targetDelay = Math.min(6000, getRandomDelayMs(safeMin, safeMax));
-            const elapsed = Date.now() - startedAt;
-            if (elapsed < targetDelay) {
-              await new Promise((r) => setTimeout(r, targetDelay - elapsed));
-            }
+          const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < targetDelay) {
+            await new Promise((r) => setTimeout(r, targetDelay - elapsed));
           }
 
           const mentionCandidate = isGroup
@@ -983,7 +1163,7 @@ export async function handleIncomingMessage(
               content &&
               typeof content === 'object' &&
               ('react' in content || 'delete' in content || 'pin' in content);
-            const sent = await sendWithTimeout(target, targetJid, content, options);
+            const sent = await pacedSendMessage(target, targetJid, content, options);
             if (!isMetaAction && sent?.key?.id) {
               rememberAiBotSentMsgId(sent.key.id);
               if (shouldAutoDelete) {
@@ -1002,18 +1182,7 @@ export async function handleIncomingMessage(
             message: Parameters<WASocket['relayMessage']>[1],
             options: Parameters<WASocket['relayMessage']>[2]
           ) => {
-            let relayTimer: NodeJS.Timeout | undefined;
-            const relayedId = await Promise.race([
-              target.relayMessage(targetJid, message, options),
-              new Promise<never>((_resolve, reject) => {
-                relayTimer = setTimeout(
-                  () => reject(new Error('WhatsApp relayMessage timed out after 25000ms')),
-                  25_000
-                );
-              }),
-            ]).finally(() => {
-              if (relayTimer) clearTimeout(relayTimer);
-            });
+            const relayedId = await pacedRelayMessage(target, targetJid, message, options);
             const effectiveId = relayedId || options?.messageId;
             if (effectiveId) {
               rememberAiBotSentMsgId(effectiveId);
@@ -1030,6 +1199,13 @@ export async function handleIncomingMessage(
             }
             return relayedId;
           };
+        }
+        if (prop === 'groupParticipantsUpdate') {
+          return async (
+            groupId: string,
+            participants: string[],
+            action: Parameters<WASocket['groupParticipantsUpdate']>[2]
+          ) => pacedGroupParticipantsUpdate(target, groupId, participants, action);
         }
         const value = Reflect.get(target, prop, receiver);
         return typeof value === 'function' ? value.bind(target) : value;
@@ -1069,20 +1245,10 @@ export async function handleIncomingMessage(
     try {
       cancelPassivePresence();
       const MAX_COMMAND_DELAY_MS = 6_000;
-      const isZeroDelayCmd =
-        command.name === 'kickall' ||
-        command.name === 'multimsg' ||
-        command.name === 'multimessage';
-      const explicitDelayMs =
-        command.name === 'kickall'
-          ? 0
-          : Math.min(Math.max(0, cmdTiming.delaySeconds), 6) * 1000;
-      const cappedMinHuman = Math.min(5000, Math.max(0, cfg.humanDelayMinMs));
-      const cappedMaxHuman = Math.min(MAX_COMMAND_DELAY_MS, Math.max(cappedMinHuman, cfg.humanDelayMaxMs));
-      const humanPaceMs =
-        !isZeroDelayCmd && cfg.humanDelayEnabled && cappedMaxHuman > 0
-          ? Math.min(MAX_COMMAND_DELAY_MS, getRandomDelayMs(cappedMinHuman, cappedMaxHuman))
-          : 0;
+      const explicitDelayMs = Math.min(Math.max(0, cmdTiming.delaySeconds), 6) * 1000;
+      const humanPaceMs = cfg.humanDelayEnabled
+        ? getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs)
+        : getMandatoryPaceDelayMs();
       const waitMs = Math.min(MAX_COMMAND_DELAY_MS, Math.max(explicitDelayMs, humanPaceMs));
 
       if (waitMs > 0) {
@@ -1114,7 +1280,13 @@ export async function handleIncomingMessage(
                 if (item.key.id) {
                   vipStore.removeProtectedPost(item.jid, item.key.id);
                 }
-                await sock.sendMessage(item.jid, { delete: item.key }).catch(() => {});
+                await pacedSendMessage(
+                  sock,
+                  item.jid,
+                  { delete: item.key },
+                  undefined,
+                  { showPresence: false }
+                ).catch(() => {});
               }
             })();
           }, cmdTiming.deleteAfterSeconds * 1000);

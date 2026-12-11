@@ -94,6 +94,7 @@ export interface BotConfigView {
   autoForwardIbToOpenGcs: boolean;
   autoReact: boolean;
   aiEnabled: boolean;
+  jarvisEnabled?: boolean;
   alwaysOnline?: boolean;
   stickerPack: string;
   stickerAuthor: string;

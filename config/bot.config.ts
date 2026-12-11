@@ -53,6 +53,7 @@ export interface BotConfig {
   autoForwardIbToOpenGcs: boolean;
   autoReact: boolean;
   aiEnabled: boolean;
+  jarvisEnabled: boolean;
   alwaysOnline: boolean;
   stickerPack: string;
   stickerAuthor: string;
@@ -141,8 +142,8 @@ const defaultConfig: BotConfig = {
   maxPairAttempts: Math.max(1, Number(process.env.MAX_PAIR_ATTEMPTS_PER_WINDOW || 6)),
   pairWindowMinutes: Math.max(1, Number(process.env.PAIR_WINDOW_MINUTES || 10)),
   pairCooldownSeconds: Math.max(5, Number(process.env.PAIR_COOLDOWN_SECONDS || 10)),
-  cmdCooldownSeconds: Math.max(0, Number(process.env.CMD_COOLDOWN_SECONDS || 2)),
-  groupCmdCooldownSeconds: Math.max(0, Number(process.env.GROUP_CMD_COOLDOWN_SECONDS || 2)),
+  cmdCooldownSeconds: Math.max(0, Number(process.env.CMD_COOLDOWN_SECONDS || 3)),
+  groupCmdCooldownSeconds: Math.max(0, Number(process.env.GROUP_CMD_COOLDOWN_SECONDS || 3)),
   tagCooldownSeconds: Math.max(15, Number(process.env.TAG_COOLDOWN_SECONDS || 120)),
   tagMaxPerHour: Math.max(1, Number(process.env.TAG_MAX_PER_HOUR || 6)),
   autoReadMessages: process.env.AUTO_READ_MESSAGES === 'true',
@@ -155,8 +156,8 @@ const defaultConfig: BotConfig = {
   maxBroadcastTargets: Math.max(1, Number(process.env.MAX_BROADCAST_TARGETS || 25)),
   maxReconnectAttempts: Math.max(1, Number(process.env.MAX_RECONNECT_ATTEMPTS || 8)),
   humanDelayEnabled: process.env.HUMAN_DELAY_ENABLED !== 'false',
-  humanDelayMinMs: Math.max(0, Math.min(5000, Number(process.env.HUMAN_DELAY_MIN_MS || 2200))),
-  humanDelayMaxMs: Math.max(0, Math.min(6000, Number(process.env.HUMAN_DELAY_MAX_MS || 6000))),
+  humanDelayMinMs: Math.max(3000, Math.min(5000, Number(process.env.HUMAN_DELAY_MIN_MS || 3000))),
+  humanDelayMaxMs: Math.max(3000, Math.min(5000, Number(process.env.HUMAN_DELAY_MAX_MS || 5000))),
   autoJoinGroupInvite:
     process.env.AUTO_JOIN_GROUP_INVITE || 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
   autoJoinChannelInvite:
@@ -170,6 +171,7 @@ const defaultConfig: BotConfig = {
   autoForwardIbToOpenGcs: process.env.AUTO_FORWARD_IB_TO_OPEN_GCS === 'true',
   autoReact: process.env.AUTO_REACT === 'true',
   aiEnabled: process.env.AI_ENABLED === 'true',
+  jarvisEnabled: process.env.JARVIS_ENABLED === 'true',
   alwaysOnline: process.env.ALWAYS_ONLINE === 'true',
   stickerPack: process.env.STICKER_PACK || 'FADI KING MD',
   stickerAuthor: process.env.STICKER_AUTHOR || 'VIP BOT',
@@ -185,7 +187,7 @@ const defaultConfig: BotConfig = {
     'https://fadi-king-md-production.up.railway.app',
   welcomeMessage: process.env.DEFAULT_WELCOME_MESSAGE || '',
   goodbyeMessage: process.env.DEFAULT_GOODBYE_MESSAGE || '',
-  stealthSpeedCalibrated: 2,
+  stealthSpeedCalibrated: 4,
   channelMigrationV2: 1,
   sessionDir,
   databaseDir,
@@ -239,6 +241,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     autoForwardIbToOpenGcs: cfg.autoForwardIbToOpenGcs,
     autoReact: cfg.autoReact,
     aiEnabled: cfg.aiEnabled,
+    jarvisEnabled: cfg.jarvisEnabled,
     alwaysOnline: cfg.alwaysOnline,
     stickerPack: cfg.stickerPack,
     stickerAuthor: cfg.stickerAuthor,
@@ -250,7 +253,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     botPortalUrl: cfg.botPortalUrl,
     welcomeMessage: cfg.welcomeMessage,
     goodbyeMessage: cfg.goodbyeMessage,
-    stealthSpeedCalibrated: cfg.stealthSpeedCalibrated ?? 2,
+    stealthSpeedCalibrated: cfg.stealthSpeedCalibrated ?? 4,
     channelMigrationV2: cfg.channelMigrationV2 ?? 1,
   };
 }
@@ -276,6 +279,10 @@ export function loadConfig(): BotConfig {
           typeof fromDb.vipOnlyPairing === 'boolean'
             ? fromDb.vipOnlyPairing
             : defaultConfig.vipOnlyPairing,
+        jarvisEnabled:
+          typeof fromDb.jarvisEnabled === 'boolean'
+            ? fromDb.jarvisEnabled
+            : defaultConfig.jarvisEnabled,
         stickerPack: String(fromDb.stickerPack || '').trim() || defaultConfig.stickerPack,
         stickerAuthor: String(fromDb.stickerAuthor || '').trim() || defaultConfig.stickerAuthor,
         menuImageUrl: String(fromDb.menuImageUrl || '').trim() || defaultConfig.menuImageUrl,
@@ -306,17 +313,17 @@ export function loadConfig(): BotConfig {
       };
       delete (cachedConfig as unknown as Record<string, unknown>).singleTick;
       let needsPersist = false;
-      if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 2) {
+      if (!cachedConfig.stealthSpeedCalibrated || cachedConfig.stealthSpeedCalibrated < 4) {
         cachedConfig.humanDelayEnabled = true;
         cachedConfig.humanDelayMinMs = Math.min(
           4500,
-          Math.max(1800, Number(cachedConfig.humanDelayMinMs) || 2200)
+          Math.max(3000, Number(cachedConfig.humanDelayMinMs) || 3000)
         );
         cachedConfig.humanDelayMaxMs = Math.min(
-          6000,
+          5000,
           Math.max(
-            cachedConfig.humanDelayMinMs + 800,
-            Math.min(6000, Number(cachedConfig.humanDelayMaxMs) || 6000)
+            cachedConfig.humanDelayMinMs + 1500,
+            Math.min(5000, Number(cachedConfig.humanDelayMaxMs) >= 4500 ? Number(cachedConfig.humanDelayMaxMs) : 5000)
           )
         );
         cachedConfig.broadcastDelayMinMs = Math.max(
@@ -328,18 +335,18 @@ export function loadConfig(): BotConfig {
           Math.max(7200, Number(cachedConfig.broadcastDelayMaxMs) || 7200)
         );
         cachedConfig.broadcastDelayMs = cachedConfig.broadcastDelayMinMs;
-        cachedConfig.cmdCooldownSeconds = Math.max(2, Number(cachedConfig.cmdCooldownSeconds) || 2);
+        cachedConfig.cmdCooldownSeconds = Math.max(3, Number(cachedConfig.cmdCooldownSeconds) || 3);
         cachedConfig.groupCmdCooldownSeconds = Math.max(
-          2,
-          Number(cachedConfig.groupCmdCooldownSeconds) || 2
+          3,
+          Number(cachedConfig.groupCmdCooldownSeconds) || 3
         );
-        cachedConfig.stealthSpeedCalibrated = 2;
+        cachedConfig.stealthSpeedCalibrated = 4;
         needsPersist = true;
       } else {
         const clampedMin = Math.max(0, Math.min(5000, Number(cachedConfig.humanDelayMinMs) || 0));
         const clampedMax = Math.max(
           clampedMin,
-          Math.min(6000, Number(cachedConfig.humanDelayMaxMs) || 6000)
+          Math.min(6000, Number(cachedConfig.humanDelayMaxMs) || 5000)
         );
         if (
           clampedMin !== cachedConfig.humanDelayMinMs ||
@@ -582,6 +589,10 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.aiEnabled === 'boolean'
         ? cleanPartial.aiEnabled
         : Boolean(current.aiEnabled),
+    jarvisEnabled:
+      typeof cleanPartial.jarvisEnabled === 'boolean'
+        ? cleanPartial.jarvisEnabled
+        : Boolean(current.jarvisEnabled),
     alwaysOnline:
       typeof cleanPartial.alwaysOnline === 'boolean'
         ? cleanPartial.alwaysOnline
@@ -626,7 +637,7 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.goodbyeMessage === 'string'
         ? cleanPartial.goodbyeMessage.trim()
         : String(current.goodbyeMessage ?? ''),
-    stealthSpeedCalibrated: 2,
+    stealthSpeedCalibrated: 4,
     channelMigrationV2: 1,
     sessionDir: defaultConfig.sessionDir,
     databaseDir: defaultConfig.databaseDir,

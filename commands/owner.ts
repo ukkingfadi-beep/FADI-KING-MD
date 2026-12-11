@@ -4,6 +4,7 @@ import { dispatchOpenGcProtectedPost } from '../handlers/group.ts';
 import { anticallStore } from '../utils/anticallStore.ts';
 import { crashGuardStore } from '../utils/crashGuard.ts';
 import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
+import { getJarvisStatusSummary } from '../utils/jarvisService.ts';
 import {
   extractBodyText,
   extractContextInfo,
@@ -1258,6 +1259,56 @@ export const ownerCommands: BotCommand[] = [
         `• \`${ctx.prefix}antivirus global on\` / \`off\` — Toggle global shield`,
         `• \`${ctx.prefix}antivirus list\` — View blacklisted attackers & incidents`,
         `• \`${ctx.prefix}antivirus unblock @user\` — Unblacklist & unblock a user`,
+      ].join('\n');
+      await ctx.reply(msg);
+      return msg;
+    },
+  },
+  {
+    name: 'jarvis',
+    aliases: ['jarvisai', 'femaleai'],
+    category: 'owner',
+    ownerOnly: true,
+    description: 'Jarvis Female AI mention-reply (Gemini text + ElevenLabs real female voice note) ko ON/OFF kare',
+    usage: 'jarvis <on|off|status>',
+    execute: async (ctx) => {
+      if (!ctx.isActivePairedUser) {
+        const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}jarvis\` can only be executed by the user who has actively paired this bot.`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      const arg = ctx.args[0]?.toLowerCase() || '';
+      const cfg = loadConfig();
+      const summary = getJarvisStatusSummary();
+
+      if (arg === 'on' || arg === 'off') {
+        const enabled = arg === 'on';
+        saveConfig({ jarvisEnabled: enabled });
+        logger.info('jarvis', `Jarvis Female AI turned ${enabled ? 'ON' : 'OFF'} by +${ctx.senderNumber || 'owner'}`);
+        const msg = enabled
+          ? [
+              `🎙️ *Jarvis Female AI turned ON*`,
+              `• Trigger: Tag/mention the bot (@bot) in any group or chat`,
+              `• Text Engine: ${summary.geminiReady ? 'Gemini AI Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
+              `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Gemini Female Voice Fallback' : '⚠️ Missing Voice API Key'}`,
+              `• Output: Conversational text reply + realistic female WhatsApp voice note`,
+            ].join('\n')
+          : `🎙️ *Jarvis Female AI turned OFF*\nBot mention auto-replies and female voice notes are now paused (persisted in database).`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      const msg = [
+        `🎙️ *Jarvis Female AI Mention-Reply*`,
+        `• Status: *${cfg.jarvisEnabled ? 'ON' : 'OFF'}*`,
+        `• Gemini AI Key: ${summary.geminiReady ? '✅ Configured' : '❌ Not Set'}`,
+        `• ElevenLabs Key: ${summary.elevenLabsReady ? `✅ Configured (\`${summary.elevenLabsPreview}\`)` : '❌ Not Set (Gemini TTS fallback)'}`,
+        `• Female Voice ID: \`${summary.voiceId}\``,
+        '',
+        `Usage:`,
+        `• \`${ctx.prefix}jarvis on\` — Enable Jarvis mention replies + female voice notes`,
+        `• \`${ctx.prefix}jarvis off\` — Disable Jarvis mention replies`,
       ].join('\n');
       await ctx.reply(msg);
       return msg;

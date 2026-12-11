@@ -31,6 +31,12 @@ import {
   pickWelcomeShayari,
   sendEncryptedPayMessage,
 } from '../utils/mediaHelper.ts';
+import {
+  getMandatoryPaceDelayMs,
+  pacedGroupParticipantsUpdate,
+  pacedSendMessage,
+  runPacedSocketAction,
+} from '../utils/actionPacer.ts';
 import { getRandomDelayMs } from '../utils/rateLimiter.ts';
 import { vipStore } from '../utils/vipStore.ts';
 import {
@@ -58,6 +64,32 @@ const msgFloodTracker = new Map<string, number[]>();
 const kickAllTracker = new Map<string, number[]>();
 const knownGroupAdminsCache = new Map<string, Set<string>>();
 const groupParticipantQueue = new Map<string, Promise<void>>();
+const guardStrikeCooldown = new Map<string, number>();
+const antiAddWarnTracker = new Map<string, number>();
+const antiBotWarnTracker = new Map<string, number>();
+
+function canCountGuardStrike(key: string, cooldownMs = 8_000): boolean {
+  const now = Date.now();
+  const prev = guardStrikeCooldown.get(key) || 0;
+  if (now - prev < cooldownMs) return false;
+  guardStrikeCooldown.set(key, now);
+  if (guardStrikeCooldown.size > 2000) {
+    for (const [k, ts] of guardStrikeCooldown.entries()) {
+      if (now - ts > 60_000) guardStrikeCooldown.delete(k);
+    }
+  }
+  return true;
+}
+
+function incrementGuardWarn(tracker: Map<string, number>, key: string): number {
+  const next = (tracker.get(key) || 0) + 1;
+  tracker.set(key, next);
+  if (tracker.size > 2000) {
+    const oldest = tracker.keys().next().value;
+    if (oldest) tracker.delete(oldest);
+  }
+  return next;
+}
 
 export function recordKnownGroupAdmins(
   groupId: string,
@@ -318,24 +350,66 @@ async function processGroupParticipantsUpdate(
                 !authorIsAdmin
             );
 
-            if ((groupCfg.antiBot && addedIsBot) || wasAddedByNonAdmin) {
-              await sock.groupParticipantsUpdate(groupId, [rawJid], 'remove').catch(() => {});
-              invalidateGroupMetadataCache(groupId);
+            if (groupCfg.antiBot && addedIsBot) {
+              const botKey = `${groupId}:${jidUserPart(bareAdded)}`;
+              if (!canCountGuardStrike(`antibot-join:${botKey}`, 10_000)) continue;
+              const strikes = incrementGuardWarn(antiBotWarnTracker, botKey);
               const targetTag = jidUserPart(bareAdded);
-              const reasonText =
-                groupCfg.antiBot && addedIsBot
-                  ? `*Anti-Bot Guard*\nUnauthorized bot @${targetTag} was automatically removed.`
-                  : `*Anti-Add Guard*\n@${jidUserPart(authorBare)} is not allowed to add members here. Removed @${targetTag}.`;
-              await sock
-                .sendMessage(groupId, {
-                  text: reasonText,
-                  mentions: [rawJid, ...(authorBare ? [authorBare] : [])],
-                })
-                .catch(() => {});
-              logger.security(
-                'groupGuard',
-                `Removed ${bareAdded} from ${groupId} (antiAdd=${Boolean(groupCfg.antiAdd)}, antiBot=${Boolean(groupCfg.antiBot)})`
-              );
+              if (strikes < 2) {
+                await pacedSendMessage(
+                  sock,
+                  groupId,
+                  {
+                    text: `⚠️ *Anti-Bot Warning 1/2*\nAutomated bot account @${targetTag} joined the group. Any bot activity or repeated addition will result in automatic removal.`,
+                    mentions: [rawJid],
+                  },
+                  undefined,
+                  { waitIfIdle: true }
+                ).catch(() => {});
+                logger.security('groupGuard', `Issued Anti-Bot Warning 1/2 for ${bareAdded} in ${groupId}`);
+              } else {
+                antiBotWarnTracker.delete(botKey);
+                await pacedGroupParticipantsUpdate(sock, groupId, [rawJid], 'remove').catch(() => {});
+                invalidateGroupMetadataCache(groupId);
+                await pacedSendMessage(sock, groupId, {
+                  text: `🛡️ *Anti-Bot Guard (2/2 — Removed)*\nUnauthorized bot @${targetTag} was removed after prior warning.`,
+                  mentions: [rawJid],
+                }).catch(() => {});
+                logger.security('groupGuard', `Removed bot ${bareAdded} from ${groupId} after warning`);
+              }
+            } else if (wasAddedByNonAdmin) {
+              const actorKey = `${groupId}:${jidUserPart(authorBare)}`;
+              if (!canCountGuardStrike(`antiadd:${actorKey}`, 10_000)) continue;
+              const strikes = incrementGuardWarn(antiAddWarnTracker, actorKey);
+              const targetTag = jidUserPart(bareAdded);
+              if (strikes < 2) {
+                await pacedSendMessage(
+                  sock,
+                  groupId,
+                  {
+                    text: `⚠️ *Anti-Add Warning 1/2*\n@${jidUserPart(authorBare)}, only Group Admins can add members here. Next unauthorized addition will automatically remove the added member.`,
+                    mentions: [authorBare],
+                  },
+                  undefined,
+                  { waitIfIdle: true }
+                ).catch(() => {});
+                logger.security(
+                  'groupGuard',
+                  `Issued Anti-Add Warning 1/2 to +${jidUserPart(authorBare)} in ${groupId}`
+                );
+              } else {
+                antiAddWarnTracker.delete(actorKey);
+                await pacedGroupParticipantsUpdate(sock, groupId, [rawJid], 'remove').catch(() => {});
+                invalidateGroupMetadataCache(groupId);
+                await pacedSendMessage(sock, groupId, {
+                  text: `🛡️ *Anti-Add Guard (2/2 — Removed)*\n@${jidUserPart(authorBare)} repeated unauthorized member addition despite warning. Removed @${targetTag}.`,
+                  mentions: [rawJid, authorBare],
+                }).catch(() => {});
+                logger.security(
+                  'groupGuard',
+                  `Removed ${bareAdded} from ${groupId} after Anti-Add warning to +${jidUserPart(authorBare)}`
+                );
+              }
             }
           }
         }
@@ -400,7 +474,7 @@ async function processGroupParticipantsUpdate(
             }
 
             if (targetsToDemote.length > 0) {
-              await sock.groupParticipantsUpdate(groupId, targetsToDemote, 'demote').catch(() => {});
+              await pacedGroupParticipantsUpdate(sock, groupId, targetsToDemote, 'demote').catch(() => {});
               invalidateGroupMetadataCache(groupId);
               const actorJid = actorParticipant?.id || actorCandidates[0] || '';
               const actorTag = actorJid ? `@${jidUserPart(actorJid)}` : 'An admin';
@@ -408,12 +482,10 @@ async function processGroupParticipantsUpdate(
               const mentions = Array.from(
                 new Set([...targetsToDemote, ...(actorJid ? [actorJid] : [])])
               );
-              await sock
-                .sendMessage(groupId, {
-                  text: `🛡️ *Anti-Admin Guard*\nOnly the *Group Creator* or *Bot Owner* can promote members here.\n• Unauthorized promotion by: ${actorTag}\n• Automatically demoted: ${targetTags}`,
-                  mentions,
-                })
-                .catch(() => {});
+              await pacedSendMessage(sock, groupId, {
+                text: `🛡️ *Anti-Admin Guard*\nOnly the *Group Creator* or *Bot Owner* can promote members here.\n• Unauthorized promotion by: ${actorTag}\n• Automatically demoted: ${targetTags}`,
+                mentions,
+              }).catch(() => {});
               logger.security(
                 'antiAdmin',
                 `Reverted unauthorized promotion of [${targetsToDemote.join(', ')}] by ${actorJid || 'unknown'} in ${groupId}`
@@ -587,7 +659,8 @@ async function processGroupParticipantsUpdate(
 
                   for (const jidCandidate of addCandidates) {
                     try {
-                      const addRes = await sock.groupParticipantsUpdate(
+                      const addRes = await pacedGroupParticipantsUpdate(
+                        sock,
                         groupId,
                         [jidCandidate],
                         'add'
@@ -628,7 +701,7 @@ async function processGroupParticipantsUpdate(
                         );
                         for (const dmJid of dmCandidates) {
                           try {
-                            await sock.sendMessage(dmJid, {
+                            await pacedSendMessage(sock, dmJid, {
                               text: `🛡️ *Anti-Admin-Kick Shield*\nYou were removed from the group${privacyBlocked ? ' (direct re-add blocked by your group privacy settings)' : ''}.\nRejoin using this official group invite link:\n${inviteLink}`,
                             });
                             break;
@@ -672,7 +745,7 @@ async function processGroupParticipantsUpdate(
 
                 const promoteJids = resolvePromoteJids(readdedTargets, freshMeta);
                 try {
-                  await sock.groupParticipantsUpdate(groupId, promoteJids, 'promote');
+                  await pacedGroupParticipantsUpdate(sock, groupId, promoteJids, 'promote');
                 } catch (promoteErr) {
                   logger.warn(
                     'antiAdminKick',
@@ -693,14 +766,14 @@ async function processGroupParticipantsUpdate(
                   });
                   if (stillNotAdmin.length > 0) {
                     const retryJids = resolvePromoteJids(stillNotAdmin, verifyMeta);
-                    await sock
-                      .groupParticipantsUpdate(groupId, retryJids, 'promote')
-                      .catch((retryErr) => {
+                    await pacedGroupParticipantsUpdate(sock, groupId, retryJids, 'promote').catch(
+                      (retryErr) => {
                         logger.warn(
                           'antiAdminKick',
                           `Retry promote failed in ${groupId}: ${(retryErr as Error).message}`
                         );
-                      });
+                      }
+                    );
                   }
                 }
               }
@@ -709,7 +782,7 @@ async function processGroupParticipantsUpdate(
               let offendingDemoted = false;
               if (!actorIsCreator && actorTargetJid && isParticipantAdmin(actorParticipant)) {
                 try {
-                  await sock.groupParticipantsUpdate(groupId, [actorTargetJid], 'demote');
+                  await pacedGroupParticipantsUpdate(sock, groupId, [actorTargetJid], 'demote');
                   offendingDemoted = true;
                 } catch (demoteErr) {
                   logger.warn(
@@ -764,15 +837,13 @@ async function processGroupParticipantsUpdate(
                 statusLines.push(`• Offending admin demoted: ${actorTag}`);
               }
 
-              await sock
-                .sendMessage(groupId, {
-                  text:
-                    update.action === 'remove'
-                      ? `🛡️ *Anti-Admin-Kick Shield*\nAdmins cannot remove other admins here!\n• Unauthorized removal by: ${actorTag}\n${statusLines.join('\n')}`
-                      : `🛡️ *Anti-Admin-Kick Shield*\nAdmins cannot demote other admins here!\n• Unauthorized demotion by: ${actorTag}\n${statusLines.join('\n')}`,
-                  mentions,
-                })
-                .catch(() => {});
+              await pacedSendMessage(sock, groupId, {
+                text:
+                  update.action === 'remove'
+                    ? `🛡️ *Anti-Admin-Kick Shield*\nAdmins cannot remove other admins here!\n• Unauthorized removal by: ${actorTag}\n${statusLines.join('\n')}`
+                    : `🛡️ *Anti-Admin-Kick Shield*\nAdmins cannot demote other admins here!\n• Unauthorized demotion by: ${actorTag}\n${statusLines.join('\n')}`,
+                mentions,
+              }).catch(() => {});
               logger.security(
                 'antiAdminKick',
                 `Restored admin(s) [${targetTags}] (readded=${readdedTargets.length}, privacyInvite=${privacyFallbackTargets.length}) after ${update.action} by ${actorJid || 'unknown'} in ${groupId}`
@@ -880,16 +951,14 @@ async function processGroupParticipantsUpdate(
                 kickAllTracker.delete(trackKey);
                 const actorTargetJid = actorParticipant?.id || actorCandidates[0] || authorRaw;
                 if (actorTargetJid) {
-                  await sock
-                    .groupParticipantsUpdate(groupId, [actorTargetJid], 'demote')
-                    .catch(() => {});
+                  await pacedGroupParticipantsUpdate(sock, groupId, [actorTargetJid], 'demote').catch(
+                    () => {}
+                  );
                   invalidateGroupMetadataCache(groupId);
-                  await sock
-                    .sendMessage(groupId, {
-                      text: `🛑 *Anti-KickAll Shield*\nMass-kick / kickall attempt detected by @${jidUserPart(actorTargetJid)}.\nThey have been automatically *demoted from Admin* to protect the group.`,
-                      mentions: [actorTargetJid],
-                    })
-                    .catch(() => {});
+                  await pacedSendMessage(sock, groupId, {
+                    text: `🛑 *Anti-KickAll Shield*\nMass-kick / kickall attempt detected by @${jidUserPart(actorTargetJid)}.\nThey have been automatically *demoted from Admin* to protect the group.`,
+                    mentions: [actorTargetJid],
+                  }).catch(() => {});
                   logger.security(
                     'antiKickAll',
                     `Demoted ${actorTargetJid} after ${recent.length} removals in ${groupId}`
@@ -1009,13 +1078,17 @@ async function processGroupParticipantsUpdate(
                 ...(shayari.line2 ? [`_${shayari.line2}_`] : []),
               ].join('\n');
 
-          await sock
-            .sendMessage(groupId, {
+          await pacedSendMessage(
+            sock,
+            groupId,
+            {
               image: cardBuffer,
               caption: captionText,
               mentions: [rawJid],
-            })
-            .catch(() => {});
+            },
+            undefined,
+            { waitIfIdle: true }
+          ).catch(() => {});
           continue;
         } catch (cardErr) {
           logger.warn('welcomeImg', `Card generation failed in ${groupId}: ${(cardErr as Error).message}`);
@@ -1027,12 +1100,16 @@ async function processGroupParticipantsUpdate(
         const welcomeText = customWelcomeTpl
           ? formatMemberTemplate(customWelcomeTpl, mentionTag, groupName, memberCount)
           : `*_${mentionUser ? `@${mentionUser}` : 'Welcome'} joined the group, welcome!_* 🎉`;
-        await sock
-          .sendMessage(groupId, {
+        await pacedSendMessage(
+          sock,
+          groupId,
+          {
             text: welcomeText,
             mentions: [rawJid],
-          })
-          .catch(() => {});
+          },
+          undefined,
+          { waitIfIdle: true }
+        ).catch(() => {});
       } else if (
         update.action === 'remove' &&
         groupCfg.goodbye &&
@@ -1042,10 +1119,16 @@ async function processGroupParticipantsUpdate(
         const goodbyeText = customGoodbyeTpl
           ? formatMemberTemplate(customGoodbyeTpl, mentionTag, groupName, memberCount)
           : `*Goodbye @${mentionUser || num}*\nWishing you all the best ahead.`;
-        await sock.sendMessage(groupId, {
-          text: goodbyeText,
-          mentions: [rawJid],
-        });
+        await pacedSendMessage(
+          sock,
+          groupId,
+          {
+            text: goodbyeText,
+            mentions: [rawJid],
+          },
+          undefined,
+          { waitIfIdle: true }
+        ).catch(() => {});
       }
     }
   } catch (err) {
@@ -1338,10 +1421,15 @@ export async function revokeGroupStatusByKey(
     id: rawKey.id,
     ...(rawKey.participant ? { participant: normalizeBareJid(rawKey.participant) } : {}),
   };
-  const [standardRes, groupStatusRes] = await Promise.allSettled([
-    sock.sendMessage(cleanChatId, { delete: cleanKey }),
-    relayGroupStatusRevokeStanza(sock, cleanChatId, cleanKey),
-  ]);
+  const [standardRes, groupStatusRes] = await runPacedSocketAction(
+    sock,
+    { showPresence: false },
+    () =>
+      Promise.allSettled([
+        sock.sendMessage(cleanChatId, { delete: cleanKey }),
+        relayGroupStatusRevokeStanza(sock, cleanChatId, cleanKey),
+      ])
+  );
   return (
     standardRes.status === 'fulfilled' ||
     (groupStatusRes.status === 'fulfilled' && Boolean(groupStatusRes.value))
@@ -1425,27 +1513,32 @@ async function deleteOffendingGroupMessage(
   const revokeTargets = collectGroupRevokeTargets(cleanChatId, msg, isStatusPayload);
   const baseParticipants = orderedTargets.slice(0, 2);
 
-  const revokePromises: Array<Promise<unknown>> = [];
-  for (const target of revokeTargets) {
-    const participantsForTarget = target.participant
-      ? Array.from(new Set([target.participant, ...baseParticipants])).slice(0, 2)
-      : baseParticipants;
+  const results = await runPacedSocketAction(
+    sock,
+    { showPresence: false },
+    async () => {
+      const revokePromises: Array<Promise<unknown>> = [];
+      for (const target of revokeTargets) {
+        const participantsForTarget = target.participant
+          ? Array.from(new Set([target.participant, ...baseParticipants])).slice(0, 2)
+          : baseParticipants;
 
-    for (const participant of participantsForTarget) {
-      const deleteKey: WAMessageKey = {
-        remoteJid: cleanChatId,
-        fromMe: target.fromMe,
-        id: target.id,
-        participant,
-      };
-      revokePromises.push(sock.sendMessage(cleanChatId, { delete: deleteKey }));
-      if (target.isGroupStatus || isStatusPayload) {
-        revokePromises.push(relayGroupStatusRevokeStanza(sock, cleanChatId, deleteKey));
+        for (const participant of participantsForTarget) {
+          const deleteKey: WAMessageKey = {
+            remoteJid: cleanChatId,
+            fromMe: target.fromMe,
+            id: target.id,
+            participant,
+          };
+          revokePromises.push(sock.sendMessage(cleanChatId, { delete: deleteKey }));
+          if (target.isGroupStatus || isStatusPayload) {
+            revokePromises.push(relayGroupStatusRevokeStanza(sock, cleanChatId, deleteKey));
+          }
+        }
       }
+      return Promise.allSettled(revokePromises);
     }
-  }
-
-  const results = await Promise.allSettled(revokePromises);
+  );
   if (isStatusPayload || revokeTargets.some((t) => t.isGroupStatus)) {
     removeStatusById(msgId);
     for (const t of revokeTargets) removeStatusById(t.id);
@@ -1490,46 +1583,49 @@ export async function enforceAntilink(
 
     const senderJid = senderParticipant?.id || senderCandidates[0] || chatId;
     const senderDisplay = jidUserPart(senderParticipant?.phoneNumber || senderJid);
+    const warnKey = jidUserPart(senderJid);
 
     await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
 
-    if (mode === 'kick') {
-      await sock.sendMessage(chatId, {
-        text: `*Antilink Protection*\n@${senderDisplay} sent an unauthorized link and has been removed.`,
-        mentions: [senderJid],
-      });
-      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
-      invalidateGroupMetadataCache(chatId);
-      logger.security('antilink', `Deleted link & kicked +${senderDisplay} in ${chatId}`);
-    } else if (mode === 'warn') {
-      const warnKey = jidUserPart(senderJid);
+    if (mode === 'warn' || mode === 'kick') {
+      if (!canCountGuardStrike(`antilink:${chatId}:${warnKey}`, 8_000)) {
+        logger.security('antilink', `Deleted burst link from +${senderDisplay} in ${chatId} (warning cooldown active)`);
+        return true;
+      }
+      const maxWarnings = mode === 'kick' ? 2 : 3;
       const warnings = { ...(groupCfg.warnings || {}) };
       const count = (warnings[warnKey] || 0) + 1;
 
-      if (count >= 3) {
+      if (count >= maxWarnings) {
         delete warnings[warnKey];
         vipStore.updateGroupConfig(chatId, { warnings });
-        await sock.sendMessage(chatId, {
-          text: `*Antilink Warning 3/3*\n@${senderDisplay} reached 3 warnings for sending links and has been removed.`,
+        await pacedSendMessage(sock, chatId, {
+          text: `🚫 *Antilink Warning ${count}/${maxWarnings} — Removed*\n@${senderDisplay} reached ${maxWarnings} warnings for sending unauthorized links and has been removed.`,
           mentions: [senderJid],
-        });
-        await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
+        }).catch(() => {});
+        await pacedGroupParticipantsUpdate(sock, chatId, [senderJid], 'remove').catch(() => {});
         invalidateGroupMetadataCache(chatId);
-        logger.security('antilink', `Deleted link & kicked +${senderDisplay} after 3/3 warnings in ${chatId}`);
+        logger.security('antilink', `Deleted link & kicked +${senderDisplay} after ${count}/${maxWarnings} warnings in ${chatId}`);
       } else {
         warnings[warnKey] = count;
         vipStore.updateGroupConfig(chatId, { warnings });
-        await sock.sendMessage(chatId, {
-          text: `*Antilink Warning ${count}/3*\n@${senderDisplay}, links are not allowed here. Message deleted (after 3 warnings you will be automatically removed).`,
+        const remainText =
+          count === maxWarnings - 1
+            ? 'final warning — next link violation removes you'
+            : `${maxWarnings - count} warnings remaining before removal`;
+        await pacedSendMessage(sock, chatId, {
+          text: `⚠️ *Antilink Warning ${count}/${maxWarnings}*\n@${senderDisplay}, links are not allowed here. Message deleted (${remainText}).`,
           mentions: [senderJid],
-        });
-        logger.security('antilink', `Deleted link & issued warning ${count}/3 to +${senderDisplay} in ${chatId}`);
+        }).catch(() => {});
+        logger.security('antilink', `Deleted link & issued warning ${count}/${maxWarnings} to +${senderDisplay} in ${chatId}`);
       }
     } else {
-      await sock.sendMessage(chatId, {
-        text: `*Antilink Guard*\n@${senderDisplay}, links are not allowed in this group.`,
-        mentions: [senderJid],
-      });
+      if (canSendGuardNotice(`antilink-del:${chatId}:${warnKey}`, 10_000)) {
+        await pacedSendMessage(sock, chatId, {
+          text: `⚠️ *Antilink Warning*\n@${senderDisplay}, links are not allowed in this group. Your message was removed.`,
+          mentions: [senderJid],
+        }).catch(() => {});
+      }
       logger.security('antilink', `Deleted link message from +${senderDisplay} in ${chatId}`);
     }
     return true;
@@ -1656,26 +1752,31 @@ export async function enforceAntiScam(
     await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
 
     const warnKey = jidUserPart(senderJid);
+    if (!canCountGuardStrike(`antiscam:${chatId}:${warnKey}`, 8_000)) {
+      logger.security('antiScam', `Deleted burst (${violation}) from +${senderDisplay} in ${chatId} (warning cooldown active)`);
+      return true;
+    }
+
     const antiScamWarnings = { ...(groupCfg.antiScamWarnings || {}) };
     const count = (antiScamWarnings[warnKey] || 0) + 1;
 
     if (count >= 3) {
       delete antiScamWarnings[warnKey];
       vipStore.updateGroupConfig(chatId, { antiScamWarnings });
-      await sock.sendMessage(chatId, {
-        text: `*Anti-Scam Shield (3/3 — Removed)*\n@${senderDisplay} was removed for *${violation}*.`,
+      await pacedSendMessage(sock, chatId, {
+        text: `🚫 *Anti-Scam Warning 3/3 — Removed*\n@${senderDisplay} was removed after 3 warnings (*${violation}*).`,
         mentions: [senderJid],
-      });
-      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
+      }).catch(() => {});
+      await pacedGroupParticipantsUpdate(sock, chatId, [senderJid], 'remove').catch(() => {});
       invalidateGroupMetadataCache(chatId);
       logger.security('antiScam', `Deleted (${violation}) & kicked +${senderDisplay} in ${chatId}`);
     } else {
       antiScamWarnings[warnKey] = count;
       vipStore.updateGroupConfig(chatId, { antiScamWarnings });
-      await sock.sendMessage(chatId, {
-        text: `*Anti-Scam Shield (${count}/3)*\n@${senderDisplay}, *${violation}* is not allowed here. Message deleted (3 warnings = auto kick).`,
+      await pacedSendMessage(sock, chatId, {
+        text: `⚠️ *Anti-Scam Warning ${count}/3*\n@${senderDisplay}, *${violation}* is not allowed here. Message deleted (3 warnings = auto removal).`,
         mentions: [senderJid],
-      });
+      }).catch(() => {});
       logger.security('antiScam', `Deleted (${violation}) & warned +${senderDisplay} (${count}/3) in ${chatId}`);
     }
     return true;
@@ -1765,43 +1866,39 @@ export async function enforceGcStatusRemove(
         : hasStatusMention
           ? 'status/group status'
           : 'group/external link';
-    if (groupCfg.gcStatusRemoveMode === 'kick') {
-      await sock.sendMessage(chatId, {
-        text: `🚫 *GC Status & Link Remove — Removed*\n@${senderDisplay} sent a ${violationLabel} and has been automatically removed.`,
-        mentions: [senderJid],
-      });
-      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
-      invalidateGroupMetadataCache(chatId);
-      logger.security('gcStatusRemove', `Deleted ${violationLabel} & kicked +${senderDisplay} in ${chatId}`);
+
+    const warnKey = jidUserPart(senderJid);
+    if (!canCountGuardStrike(`gcstatus:${chatId}:${warnKey}`, 8_000)) {
+      logger.security('gcStatusRemove', `Deleted burst ${violationLabel} from +${senderDisplay} in ${chatId} (warning cooldown active)`);
       return true;
     }
 
-    const warnKey = jidUserPart(senderJid);
+    const maxWarnings = groupCfg.gcStatusRemoveMode === 'kick' ? 2 : 3;
     const gcStatusWarnings = { ...(groupCfg.gcStatusWarnings || {}) };
     const count = (gcStatusWarnings[warnKey] || 0) + 1;
 
-    if (count >= 3) {
+    if (count >= maxWarnings) {
       delete gcStatusWarnings[warnKey];
       vipStore.updateGroupConfig(chatId, { gcStatusWarnings });
-      await sock.sendMessage(chatId, {
-        text: `🚫 *GC Status/Link Warning 3/3 — Removed*\n@${senderDisplay} reached 3 warnings for sending a ${violationLabel}. Status & message deleted and member removed.`,
+      await pacedSendMessage(sock, chatId, {
+        text: `🚫 *GC Status/Link Warning ${count}/${maxWarnings} — Removed*\n@${senderDisplay} reached ${maxWarnings} warnings for sending a ${violationLabel}. Status & message deleted and member removed.`,
         mentions: [senderJid],
-      });
-      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
+      }).catch(() => {});
+      await pacedGroupParticipantsUpdate(sock, chatId, [senderJid], 'remove').catch(() => {});
       invalidateGroupMetadataCache(chatId);
-      logger.security('gcStatusRemove', `Deleted ${violationLabel} & removed +${senderDisplay} after 3/3 warnings in ${chatId}`);
+      logger.security('gcStatusRemove', `Deleted ${violationLabel} & removed +${senderDisplay} after ${count}/${maxWarnings} warnings in ${chatId}`);
     } else {
       gcStatusWarnings[warnKey] = count;
       vipStore.updateGroupConfig(chatId, { gcStatusWarnings });
       const remainMsg =
-        count === 1
-          ? '2 warnings remaining before removal'
-          : 'final warning — next violation removes you';
-      await sock.sendMessage(chatId, {
-        text: `⚠️ *GC Status/Link Warning ${count}/3*\n@${senderDisplay}, sending links or group statuses is not allowed here. Status & message deleted (${remainMsg}).`,
+        count === maxWarnings - 1
+          ? 'final warning — next violation removes you'
+          : `${maxWarnings - count} warnings remaining before removal`;
+      await pacedSendMessage(sock, chatId, {
+        text: `⚠️ *GC Status/Link Warning ${count}/${maxWarnings}*\n@${senderDisplay}, sending links or group statuses is not allowed here. Status & message deleted (${remainMsg}).`,
         mentions: [senderJid],
-      });
-      logger.security('gcStatusRemove', `Deleted ${violationLabel} & issued warning ${count}/3 to +${senderDisplay} in ${chatId}`);
+      }).catch(() => {});
+      logger.security('gcStatusRemove', `Deleted ${violationLabel} & issued warning ${count}/${maxWarnings} to +${senderDisplay} in ${chatId}`);
     }
     return true;
   } catch (err) {
@@ -1870,10 +1967,12 @@ export async function enforceAntiStatusMention(
     const senderDisplay = jidUserPart(senderParticipant?.phoneNumber || senderJid);
 
     await deleteOffendingGroupMessage(sock, chatId, msg, meta, senderParticipant, senderCandidates);
-    await sock.sendMessage(chatId, {
-      text: `*Anti-Mention Status*\n@${senderDisplay}, mentioning this group in your WhatsApp Status is not allowed here.`,
-      mentions: [senderJid],
-    });
+    if (canSendGuardNotice(`antimention:${chatId}:${jidUserPart(senderJid)}`, 10_000)) {
+      await pacedSendMessage(sock, chatId, {
+        text: `⚠️ *Anti-Mention Status Warning*\n@${senderDisplay}, mentioning this group in your WhatsApp Status is not allowed here. Your status mention was removed.`,
+        mentions: [senderJid],
+      }).catch(() => {});
+    }
     logger.security('antiMention', `Deleted group status mention from +${senderDisplay} in ${chatId}`);
     return true;
   } catch (err) {
@@ -1902,20 +2001,18 @@ export async function dispatchOpenGcProtectedPost(
   }
 
   const cfg = loadConfig();
-  const minDelay = Math.max(2800, cfg.broadcastDelayMinMs);
+  const minDelay = Math.max(3000, cfg.broadcastDelayMinMs);
   const maxDelay = Math.max(minDelay + 1200, cfg.broadcastDelayMaxMs);
 
   let sent = 0;
   for (let i = 0; i < openGroups.length; i += 1) {
     const gc = openGroups[i];
     try {
-      await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
-      await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
-      const result = await sock.sendMessage(
+      const result = await pacedSendMessage(
+        sock,
         gc.id,
         urlInfo ? { text: textPayload, linkPreview: urlInfo } : { text: textPayload }
       );
-      void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
       sent += 1;
       if (result?.key?.id) {
         vipStore.registerProtectedPost(result.key.id, gc.id, textPayload, 0);
@@ -1948,24 +2045,26 @@ export async function dispatchOpenGcPayMessage(
   }
 
   const cfg = loadConfig();
-  const minDelay = Math.max(2800, cfg.broadcastDelayMinMs);
+  const minDelay = Math.max(3000, cfg.broadcastDelayMinMs);
   const maxDelay = Math.max(minDelay + 1200, cfg.broadcastDelayMaxMs);
 
   let sent = 0;
   for (let i = 0; i < openGroups.length; i += 1) {
     const gc = openGroups[i];
     try {
-      await sock.sendPresenceUpdate('composing', gc.id).catch(() => {});
-      await new Promise((r) => setTimeout(r, getRandomDelayMs(550, 1100)));
-      const res = await sendEncryptedPayMessage(sock, {
-        chatId: gc.id,
-        finalText: params.finalText,
-        linkUrl: params.linkUrl,
-        currency: params.currency,
-        amount1000: params.amount1000,
-        requestFrom: params.requestFrom,
-      });
-      void sock.sendPresenceUpdate('paused', gc.id).catch(() => {});
+      const res = await runPacedSocketAction(
+        sock,
+        { presenceJid: gc.id, presenceMode: 'composing', showPresence: true },
+        () =>
+          sendEncryptedPayMessage(sock, {
+            chatId: gc.id,
+            finalText: params.finalText,
+            linkUrl: params.linkUrl,
+            currency: params.currency,
+            amount1000: params.amount1000,
+            requestFrom: params.requestFrom,
+          })
+      );
       sent += 1;
       if (res.keyId) {
         vipStore.registerProtectedPost(res.keyId, gc.id, res.finalText, 0, {
@@ -1998,20 +2097,24 @@ export async function handleAntidelete(
     if (!chatId || !protocolMsg || protocolMsg.type !== 0 || !protocolMsg.key?.id) return;
     if (!chatId.endsWith('@g.us')) return;
 
-    // 1. Protected Open-GC / PayMsg Anti-Delete Lock: even if a Group Admin deletes it, repost after natural jitter!
+    // 1. Protected Open-GC / PayMsg Anti-Delete Lock: even if a Group Admin deletes it, repost after natural 3-5s pacing!
     const protectedPost = vipStore.consumeProtectedPost(chatId, protocolMsg.key.id);
     if (protectedPost) {
       if (protectedPost.repostCount < 10) {
-        await new Promise((r) => setTimeout(r, getRandomDelayMs(900, 1900)));
         if (protectedPost.paymsg) {
-          const resentPay = await sendEncryptedPayMessage(sock, {
-            chatId,
-            finalText: protectedPost.paymsg.finalText,
-            linkUrl: protectedPost.paymsg.linkUrl,
-            currency: protectedPost.paymsg.currency,
-            amount1000: protectedPost.paymsg.amount1000,
-            requestFrom: protectedPost.paymsg.requestFrom,
-          }).catch(() => null);
+          const resentPay = await runPacedSocketAction(
+            sock,
+            { presenceJid: chatId, presenceMode: 'composing', waitIfIdle: true },
+            () =>
+              sendEncryptedPayMessage(sock, {
+                chatId,
+                finalText: protectedPost.paymsg!.finalText,
+                linkUrl: protectedPost.paymsg!.linkUrl,
+                currency: protectedPost.paymsg!.currency,
+                amount1000: protectedPost.paymsg!.amount1000,
+                requestFrom: protectedPost.paymsg!.requestFrom,
+              })
+          ).catch(() => null);
           if (resentPay?.keyId) {
             vipStore.registerProtectedPost(
               resentPay.keyId,
@@ -2022,7 +2125,13 @@ export async function handleAntidelete(
             );
           }
         } else {
-          const resent = await sock.sendMessage(chatId, { text: protectedPost.text }).catch(() => null);
+          const resent = await pacedSendMessage(
+            sock,
+            chatId,
+            { text: protectedPost.text },
+            undefined,
+            { waitIfIdle: true }
+          ).catch(() => null);
           if (resent?.key?.id) {
             vipStore.registerProtectedPost(
               resent.key.id,
@@ -2051,10 +2160,16 @@ export async function handleAntidelete(
     const text = extractBodyText(original.message);
     if (!text) return;
 
-    await sock.sendMessage(chatId, {
-      text: `*Antidelete Recovered*\n• From: @${senderNum}\n• Deleted Message:\n${text}`,
-      mentions: [deletedBy],
-    });
+    await pacedSendMessage(
+      sock,
+      chatId,
+      {
+        text: `*Antidelete Recovered*\n• From: @${senderNum}\n• Deleted Message:\n${text}`,
+        mentions: [deletedBy],
+      },
+      undefined,
+      { waitIfIdle: true }
+    );
   } catch (err) {
     logger.warn('antidelete', `Antidelete recovery failed: ${(err as Error).message}`);
   }
@@ -2191,19 +2306,31 @@ export async function enforceAdvancedGroupGuards(
       }
     }
 
-    // 2. Anti-Bot Check
+    // 2. Anti-Bot Check (warning-first before removal)
     if (groupCfg.antiBot && isAutomatedBotMessage(msg, senderCandidates)) {
       await deleteCurrentMsg();
       if (botIsAdmin) {
-        await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove').catch(() => {});
-        invalidateGroupMetadataCache(chatId);
-        await sock
-          .sendMessage(chatId, {
-            text: `*Anti-Bot Shield*\nRemoved automated bot account @${senderKey}.`,
+        const botKey = `${chatId}:${senderKey}`;
+        if (!canCountGuardStrike(`antibot-msg:${botKey}`, 8_000)) {
+          return true;
+        }
+        const strikes = incrementGuardWarn(antiBotWarnTracker, botKey);
+        if (strikes < 2) {
+          await pacedSendMessage(sock, chatId, {
+            text: `⚠️ *Anti-Bot Warning 1/2*\n@${senderKey}, automated bot messages are not allowed here. Message deleted — repeated bot messages will trigger removal.`,
             mentions: [senderJid],
-          })
-          .catch(() => {});
-        logger.security('antiBot', `Kicked bot +${senderKey} in ${chatId}`);
+          }).catch(() => {});
+          logger.security('antiBot', `Warned automated bot +${senderKey} (1/2) in ${chatId}`);
+        } else {
+          antiBotWarnTracker.delete(botKey);
+          await pacedSendMessage(sock, chatId, {
+            text: `🛡️ *Anti-Bot Shield (2/2 — Removed)*\nAutomated bot account @${senderKey} continued despite warning and has been removed.`,
+            mentions: [senderJid],
+          }).catch(() => {});
+          await pacedGroupParticipantsUpdate(sock, chatId, [senderJid], 'remove').catch(() => {});
+          invalidateGroupMetadataCache(chatId);
+          logger.security('antiBot', `Kicked bot +${senderKey} in ${chatId} after warning`);
+        }
       }
       return true;
     }
@@ -2214,12 +2341,10 @@ export async function enforceAdvancedGroupGuards(
       await deleteCurrentMsg();
       logger.security('antiPayMsg', `Deleted payment message from +${senderKey} in ${chatId}`);
       if (canSendGuardNotice(`pay:${chatId}:${senderKey}`)) {
-        await sock
-          .sendMessage(chatId, {
-            text: `*Anti-PayMsg Guard*\n@${senderKey}, payment, order, and invoice messages are not allowed in this group.`,
-            mentions: [senderJid],
-          })
-          .catch(() => {});
+        await pacedSendMessage(sock, chatId, {
+          text: `⚠️ *Anti-PayMsg Warning*\n@${senderKey}, payment, order, and invoice messages are not allowed in this group.`,
+          mentions: [senderJid],
+        }).catch(() => {});
       }
       return true;
     }
@@ -2234,12 +2359,10 @@ export async function enforceAdvancedGroupGuards(
       if (!botIsAdmin) return false;
       await deleteCurrentMsg();
       if (canSendGuardNotice(`fwd:${chatId}:${senderKey}`)) {
-        await sock
-          .sendMessage(chatId, {
-            text: `*Anti-Forward Guard*\n@${senderKey}, forwarded messages are not allowed in this group.`,
-            mentions: [senderJid],
-          })
-          .catch(() => {});
+        await pacedSendMessage(sock, chatId, {
+          text: `⚠️ *Anti-Forward Warning*\n@${senderKey}, forwarded messages are not allowed in this group.`,
+          mentions: [senderJid],
+        }).catch(() => {});
       }
       return true;
     }
@@ -2249,12 +2372,10 @@ export async function enforceAdvancedGroupGuards(
       if (!botIsAdmin) return false;
       await deleteCurrentMsg();
       if (canSendGuardNotice(`stk:${chatId}:${senderKey}`)) {
-        await sock
-          .sendMessage(chatId, {
-            text: `*Anti-Sticker Guard*\n@${senderKey}, stickers are disabled in this group.`,
-            mentions: [senderJid],
-          })
-          .catch(() => {});
+        await pacedSendMessage(sock, chatId, {
+          text: `⚠️ *Anti-Sticker Warning*\n@${senderKey}, stickers are disabled in this group.`,
+          mentions: [senderJid],
+        }).catch(() => {});
       }
       return true;
     }
@@ -2271,12 +2392,10 @@ export async function enforceAdvancedGroupGuards(
       if (!botIsAdmin) return false;
       await deleteCurrentMsg();
       if (canSendGuardNotice(`med:${chatId}:${senderKey}`)) {
-        await sock
-          .sendMessage(chatId, {
-            text: `*Anti-Media Guard*\n@${senderKey}, media files and voice notes are not allowed in this group.`,
-            mentions: [senderJid],
-          })
-          .catch(() => {});
+        await pacedSendMessage(sock, chatId, {
+          text: `⚠️ *Anti-Media Warning*\n@${senderKey}, media files and voice notes are not allowed in this group.`,
+          mentions: [senderJid],
+        }).catch(() => {});
       }
       return true;
     }
@@ -2290,14 +2409,12 @@ export async function enforceAdvancedGroupGuards(
         const waitSec = Math.max(1, Math.ceil((slowSeconds * 1000 - elapsedMs) / 1000));
         await deleteCurrentMsg();
         const prevNotice = slowModeNoticeCooldown.get(trackKey) || 0;
-        if (now - prevNotice >= 8_000) {
+        if (now - prevNotice >= 10_000) {
           slowModeNoticeCooldown.set(trackKey, now);
-          await sock
-            .sendMessage(chatId, {
-              text: `🐢 *Slow Mode Active (${slowSeconds}s)*\n@${senderKey}, please wait *${waitSec}s* before sending another message.`,
-              mentions: [senderJid],
-            })
-            .catch(() => {});
+          await pacedSendMessage(sock, chatId, {
+            text: `🐢 *Slow Mode Warning (${slowSeconds}s)*\n@${senderKey}, please wait *${waitSec}s* before sending another message.`,
+            mentions: [senderJid],
+          }).catch(() => {});
         }
         return true;
       }

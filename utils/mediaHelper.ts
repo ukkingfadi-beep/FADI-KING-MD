@@ -28,7 +28,11 @@ import {
   normalizeBareJid,
   unwrapMessage,
 } from './jidHelper.ts';
-import { isGeminiConfigured, synthesizePakistaniFemaleTts } from './geminiService.ts';
+import {
+  isGeminiConfigured,
+  synthesizeAlternateMaleTts,
+  synthesizePakistaniFemaleTts,
+} from './geminiService.ts';
 import { logger } from './logger.ts';
 
 const execFileAsync = promisify(execFile);
@@ -1836,5 +1840,616 @@ export async function sendEncryptedPayMessage(
     requestFrom,
   };
 }
+
+export function injectWebpStickerExif(
+  webpBuffer: Buffer,
+  packName: string,
+  packPublisher: string,
+  emojis: string[] = ['👑']
+): Buffer {
+  if (
+    webpBuffer.length < 16 ||
+    webpBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    webpBuffer.toString('ascii', 8, 12) !== 'WEBP'
+  ) {
+    throw new Error('Input buffer is not a valid WebP sticker.');
+  }
+
+  const info = inspectWebpStickerBuffer(webpBuffer);
+  const width = Math.max(1, info.width || 512);
+  const height = Math.max(1, info.height || 512);
+
+  const chunks: Array<{ id: string; data: Buffer }> = [];
+  let offset = 12;
+  let hasAlpha = false;
+  let hasAnim = false;
+  let vp8xChunkData: Buffer | null = null;
+
+  while (offset + 8 <= webpBuffer.length) {
+    const id = webpBuffer.toString('ascii', offset, offset + 4);
+    const size = webpBuffer.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    const end = Math.min(webpBuffer.length, start + size);
+    const data = Buffer.from(webpBuffer.subarray(start, end));
+
+    if (id === 'ALPH') hasAlpha = true;
+    if (id === 'ANIM') hasAnim = true;
+
+    if (id === 'EXIF') {
+      // Strip old EXIF chunk so our new pack metadata replaces it cleanly
+    } else if (id === 'VP8X' && data.length >= 10) {
+      data[0] = data[0] | 0x08; // Enable EXIF flag bit
+      vp8xChunkData = data;
+      chunks.push({ id, data });
+    } else {
+      chunks.push({ id, data });
+    }
+
+    offset = start + size + (size % 2);
+  }
+
+  if (!vp8xChunkData) {
+    const vp8x = Buffer.alloc(10, 0);
+    let flags = 0x08;
+    if (hasAlpha) flags |= 0x10;
+    if (hasAnim) flags |= 0x02;
+    vp8x[0] = flags;
+    vp8x.writeUIntLE(Math.max(0, width - 1), 4, 3);
+    vp8x.writeUIntLE(Math.max(0, height - 1), 7, 3);
+    chunks.unshift({ id: 'VP8X', data: vp8x });
+  }
+
+  const metadataJson = JSON.stringify({
+    'sticker-pack-id': `fkmd-${Date.now().toString(36)}`,
+    'sticker-pack-name': packName.slice(0, 64) || 'FADI KING MD',
+    'sticker-pack-publisher': packPublisher.slice(0, 64) || 'FADI KING MD',
+    emojis: emojis.length > 0 ? emojis : ['👑'],
+  });
+  const jsonBuf = Buffer.from(metadataJson, 'utf8');
+  const exifHeader = Buffer.from([
+    0x49, 0x49, 0x2a, 0x00,
+    0x08, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x41, 0x57,
+    0x07, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x16, 0x00,
+    0x00, 0x00,
+  ]);
+  exifHeader.writeUInt32LE(jsonBuf.length, 14);
+  chunks.push({ id: 'EXIF', data: Buffer.concat([exifHeader, jsonBuf]) });
+
+  const encodedChunks: Buffer[] = [];
+  for (const ch of chunks) {
+    const head = Buffer.alloc(8);
+    head.write(ch.id, 0, 4, 'ascii');
+    head.writeUInt32LE(ch.data.length, 4);
+    encodedChunks.push(head, ch.data);
+    if (ch.data.length % 2 === 1) {
+      encodedChunks.push(Buffer.from([0x00]));
+    }
+  }
+
+  const body = Buffer.concat(encodedChunks);
+  const riffHead = Buffer.alloc(12);
+  riffHead.write('RIFF', 0, 4, 'ascii');
+  riffHead.writeUInt32LE(4 + body.length, 4);
+  riffHead.write('WEBP', 8, 4, 'ascii');
+  return Buffer.concat([riffHead, body]);
+}
+
+export async function applyBlurToImageBuffer(inputBuffer: Buffer, sigma = 8): Promise<Buffer> {
+  if (!(await isFfmpegAvailable())) {
+    throw new Error('FFmpeg is not available on this server to apply blur.');
+  }
+  const safeSigma = Math.max(1, Math.min(25, Number(sigma) || 8));
+  const bin = resolveFfmpegBin();
+  const tmpDir = os.tmpdir();
+  const id = `fkmd_blur_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inPath = path.join(tmpDir, `${id}.img`);
+  const outPath = path.join(tmpDir, `${id}_blur.png`);
+
+  try {
+    await fs.promises.writeFile(inPath, inputBuffer);
+    await execFileAsync(
+      bin,
+      ['-y', '-i', inPath, '-vf', `gblur=sigma=${safeSigma}:steps=2`, '-frames:v', '1', outPath],
+      { timeout: 20000 }
+    );
+    return await fs.promises.readFile(outPath);
+  } finally {
+    await Promise.all([
+      fs.promises.unlink(inPath).catch(() => {}),
+      fs.promises.unlink(outPath).catch(() => {}),
+    ]);
+  }
+}
+
+export async function upscaleImageHd(inputBuffer: Buffer): Promise<Buffer> {
+  if (!(await isFfmpegAvailable())) {
+    throw new Error('FFmpeg is not available on this server to enhance image HD.');
+  }
+  const bin = resolveFfmpegBin();
+  const tmpDir = os.tmpdir();
+  const id = `fkmd_hd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inPath = path.join(tmpDir, `${id}.img`);
+  const outPath = path.join(tmpDir, `${id}_hd.jpg`);
+
+  try {
+    await fs.promises.writeFile(inPath, inputBuffer);
+    await execFileAsync(
+      bin,
+      [
+        '-y',
+        '-i', inPath,
+        '-vf',
+        "scale='min(2560,iw*2)':'min(2560,ih*2)':force_original_aspect_ratio=decrease:flags=lanczos,unsharp=5:5:0.9:3:3:0.35,eq=contrast=1.05:saturation=1.06",
+        '-q:v', '2',
+        '-frames:v', '1',
+        outPath,
+      ],
+      { timeout: 25000 }
+    );
+    return await fs.promises.readFile(outPath);
+  } finally {
+    await Promise.all([
+      fs.promises.unlink(inPath).catch(() => {}),
+      fs.promises.unlink(outPath).catch(() => {}),
+    ]);
+  }
+}
+
+export async function removeBackgroundFromImage(
+  inputBuffer: Buffer
+): Promise<{ buffer: Buffer; method: string; mimetype: string }> {
+  const removeBgKey = (process.env.REMOVE_BG_API_KEY || '').trim();
+  if (removeBgKey) {
+    try {
+      const form = new FormData();
+      form.append('image_file', new Blob([new Uint8Array(inputBuffer)]), 'image.png');
+      form.append('size', 'auto');
+      const res = await fetch('https://api.remove.bg/v1.0/removebg', {
+        method: 'POST',
+        headers: { 'X-Api-Key': removeBgKey },
+        body: form,
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (res.ok) {
+        const arr = await res.arrayBuffer();
+        if (arr.byteLength > 0) {
+          return {
+            buffer: Buffer.from(arr),
+            method: 'remove.bg HD API',
+            mimetype: 'image/png',
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to local FFmpeg edge-alpha cutout
+    }
+  }
+
+  if (!(await isFfmpegAvailable())) {
+    throw new Error('FFmpeg is not available on this server for background removal.');
+  }
+
+  const bin = resolveFfmpegBin();
+  const tmpDir = os.tmpdir();
+  const id = `fkmd_rmbg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inPath = path.join(tmpDir, `${id}.img`);
+  const normPngPath = path.join(tmpDir, `${id}_norm.png`);
+  const rawPath = path.join(tmpDir, `${id}.rgba`);
+  const outPngPath = path.join(tmpDir, `${id}_nobg.png`);
+
+  try {
+    await fs.promises.writeFile(inPath, inputBuffer);
+    await execFileAsync(
+      bin,
+      [
+        '-y',
+        '-i', inPath,
+        '-vf', "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
+        '-frames:v', '1',
+        normPngPath,
+      ],
+      { timeout: 15000 }
+    );
+
+    const pngBuf = await fs.promises.readFile(normPngPath);
+    if (pngBuf.length < 24 || pngBuf.toString('ascii', 1, 4) !== 'PNG') {
+      throw new Error('Could not decode image dimensions.');
+    }
+    const width = pngBuf.readUInt32BE(16);
+    const height = pngBuf.readUInt32BE(20);
+    if (!width || !height || width * height > 2_000_000) {
+      throw new Error('Image dimensions unsupported for background cutout.');
+    }
+
+    await execFileAsync(
+      bin,
+      ['-y', '-i', normPngPath, '-f', 'rawvideo', '-pix_fmt', 'rgba', rawPath],
+      { timeout: 15000 }
+    );
+    const rgba = await fs.promises.readFile(rawPath);
+    if (rgba.length < width * height * 4) {
+      throw new Error('RGBA buffer size mismatch.');
+    }
+
+    const sampleCoords: Array<[number, number]> = [
+      [0, 0],
+      [width - 1, 0],
+      [0, height - 1],
+      [width - 1, height - 1],
+      [Math.floor(width / 2), 0],
+      [Math.floor(width / 2), height - 1],
+      [0, Math.floor(height / 2)],
+      [width - 1, Math.floor(height / 2)],
+    ];
+
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    for (const [sx, sy] of sampleCoords) {
+      const idx = (sy * width + sx) * 4;
+      sumR += rgba[idx];
+      sumG += rgba[idx + 1];
+      sumB += rgba[idx + 2];
+    }
+    const bgR = sumR / sampleCoords.length;
+    const bgG = sumG / sampleCoords.length;
+    const bgB = sumB / sampleCoords.length;
+
+    const totalPixels = width * height;
+    const visited = new Uint8Array(totalPixels);
+    const queue = new Int32Array(totalPixels);
+    let head = 0;
+    let tail = 0;
+
+    const enqueue = (px: number, py: number) => {
+      if (px < 0 || py < 0 || px >= width || py >= height) return;
+      const pos = py * width + px;
+      if (visited[pos]) return;
+      visited[pos] = 1;
+      queue[tail++] = pos;
+    };
+
+    for (let x = 0; x < width; x += 1) {
+      enqueue(x, 0);
+      enqueue(x, height - 1);
+    }
+    for (let y = 1; y < height - 1; y += 1) {
+      enqueue(0, y);
+      enqueue(width - 1, y);
+    }
+
+    const hardDistSq = 46 * 46;
+    const softDistSq = 68 * 68;
+
+    while (head < tail) {
+      const pos = queue[head++];
+      const idx = pos * 4;
+      const dr = rgba[idx] - bgR;
+      const dg = rgba[idx + 1] - bgG;
+      const db = rgba[idx + 2] - bgB;
+      const distSq = dr * dr + dg * dg + db * db;
+
+      if (distSq <= softDistSq) {
+        if (distSq <= hardDistSq) {
+          rgba[idx + 3] = 0;
+        } else {
+          const factor = (distSq - hardDistSq) / (softDistSq - hardDistSq);
+          rgba[idx + 3] = Math.min(rgba[idx + 3], Math.round(factor * 180));
+        }
+
+        const x = pos % width;
+        const y = Math.floor(pos / width);
+        enqueue(x + 1, y);
+        enqueue(x - 1, y);
+        enqueue(x, y + 1);
+        enqueue(x, y - 1);
+      }
+    }
+
+    await fs.promises.writeFile(rawPath, rgba);
+    await execFileAsync(
+      bin,
+      ['-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${width}x${height}`, '-i', rawPath, outPngPath],
+      { timeout: 15000 }
+    );
+    const outBuf = await fs.promises.readFile(outPngPath);
+    return {
+      buffer: outBuf,
+      method: 'Edge Alpha Cutout',
+      mimetype: 'image/png',
+    };
+  } finally {
+    await Promise.all([
+      fs.promises.unlink(inPath).catch(() => {}),
+      fs.promises.unlink(normPngPath).catch(() => {}),
+      fs.promises.unlink(rawPath).catch(() => {}),
+      fs.promises.unlink(outPngPath).catch(() => {}),
+    ]);
+  }
+}
+
+function wrapStickerWords(rawText: string, maxCharsPerLine = 13, maxLines = 4): string[] {
+  const words = sanitizeSvgText(rawText).split(/\s+/).filter(Boolean);
+  if (words.length === 0) return ['FADI KING'];
+  const lines: string[] = [];
+  let current = '';
+
+  for (const word of words) {
+    if (word.length > maxCharsPerLine && !current) {
+      lines.push(word.slice(0, maxCharsPerLine));
+      if (lines.length >= maxLines) break;
+      continue;
+    }
+    const next = current ? `${current} ${word}` : word;
+    if (next.length <= maxCharsPerLine) {
+      current = next;
+    } else {
+      lines.push(current);
+      if (lines.length >= maxLines) {
+        current = '';
+        break;
+      }
+      current = word.slice(0, maxCharsPerLine);
+    }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  }
+  return lines.slice(0, maxLines);
+}
+
+export async function renderTtpSticker(
+  rawText: string,
+  packName = 'FADI KING MD',
+  packPublisher = 'TTP Sticker'
+): Promise<Buffer> {
+  const clean = sanitizeSvgText(rawText).slice(0, 72);
+  if (!clean) {
+    throw new Error('Provide text for `.ttp` sticker.');
+  }
+
+  const lines = wrapStickerWords(clean, 12, 4);
+  const longestLine = Math.max(...lines.map((l) => l.length), 1);
+  let fontSize = 90;
+  if (longestLine >= 11 || lines.length >= 4) fontSize = 54;
+  else if (longestLine >= 8 || lines.length >= 3) fontSize = 66;
+  else if (longestLine >= 5 || lines.length === 2) fontSize = 78;
+
+  const palettes: Array<[string, string, string]> = [
+    ['#38bdf8', '#818cf8', '#f472b6'],
+    ['#facc15', '#fb923c', '#ef4444'],
+    ['#34d399', '#22d3ee', '#3b82f6'],
+    ['#f43f5e', '#ec4899', '#a855f7'],
+    ['#fde047', '#4ade80', '#2dd4bf'],
+  ];
+  const [c1, c2, c3] = palettes[Math.floor(Math.random() * palettes.length)];
+  const lineHeight = Math.round(fontSize * 1.18);
+  const totalHeight = lines.length * lineHeight;
+  const startY = Math.round((512 - totalHeight) / 2 + fontSize * 0.85);
+
+  const textElements = lines
+    .map((line, i) => {
+      const y = startY + i * lineHeight;
+      return `
+        <text x="256" y="${y + 4}" text-anchor="middle" font-family="Noto Sans" font-weight="700" font-size="${fontSize}" fill="#020617" fill-opacity="0.72">${escapeXml(line)}</text>
+        <text x="256" y="${y}" text-anchor="middle" font-family="Noto Sans" font-weight="700" font-size="${fontSize}" fill="url(#ttpGrad)" stroke="#0f172a" stroke-width="11" stroke-linejoin="round" paint-order="stroke">${escapeXml(line)}</text>
+      `;
+    })
+    .join('\n');
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+    <defs>
+      <linearGradient id="ttpGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="${c1}"/>
+        <stop offset="50%" stop-color="${c2}"/>
+        <stop offset="100%" stop-color="${c3}"/>
+      </linearGradient>
+    </defs>
+    ${textElements}
+  </svg>`;
+
+  const fontFiles = resolveBundledWelcomeFonts();
+  const resvg = new Resvg(svg, {
+    fitTo: { mode: 'width', value: 512 },
+    font: {
+      fontFiles,
+      loadSystemFonts: fontFiles.length === 0,
+      defaultFontFamily: 'Noto Sans',
+    },
+  });
+
+  const pngBuf = Buffer.from(resvg.render().asPng());
+  const webpBuf = await convertMediaToWebpSticker(pngBuf, false);
+  return injectWebpStickerExif(webpBuf, packName, packPublisher, ['🎨']);
+}
+
+export async function renderEmojiMixFallbackPng(e1: string, e2: string): Promise<Buffer> {
+  const clean1 = (e1 || '😀').slice(0, 6);
+  const clean2 = (e2 || '😎').slice(0, 6);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+    <defs>
+      <radialGradient id="mixBg" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#facc15" stop-opacity="0.28"/>
+        <stop offset="65%" stop-color="#ec4899" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <circle cx="256" cy="256" r="230" fill="url(#mixBg)"/>
+    <text x="195" y="295" text-anchor="middle" font-size="195" font-family="Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji, Noto Sans">${escapeXml(clean1)}</text>
+    <text x="320" y="325" text-anchor="middle" font-size="185" font-family="Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji, Noto Sans">${escapeXml(clean2)}</text>
+  </svg>`;
+
+  const fontFiles = resolveBundledWelcomeFonts();
+  const resvg = new Resvg(svg, {
+    fitTo: { mode: 'width', value: 512 },
+    font: {
+      fontFiles,
+      loadSystemFonts: true,
+      defaultFontFamily: 'Noto Sans',
+    },
+  });
+  return Buffer.from(resvg.render().asPng());
+}
+
+export async function synthesizeTts2VoiceNote(
+  rawText: string,
+  langHint?: string
+): Promise<{
+  buffer: Buffer;
+  mimetype: string;
+  ptt: boolean;
+  lang: string;
+  voiceLabel: string;
+  seconds?: number;
+  waveform?: Uint8Array;
+}> {
+  const clean = rawText.trim().slice(0, 650);
+  if (!clean) {
+    throw new Error('Provide text or reply to a message for `.tts2`.');
+  }
+
+  const detectedLang = langHint || (/[\u0600-\u06FF]/.test(clean) ? 'ur' : 'en-GB');
+
+  if (isGeminiConfigured()) {
+    try {
+      const wavBuffer = await synthesizeAlternateMaleTts(clean);
+      const hasFfmpeg = await isFfmpegAvailable();
+      if (hasFfmpeg) {
+        const voice = await convertAudioPartsToWhatsAppVoice([wavBuffer], 'wav');
+        return {
+          buffer: voice.buffer,
+          mimetype: 'audio/ogg; codecs=opus',
+          ptt: true,
+          lang: detectedLang,
+          voiceLabel: 'Studio Male (Fenrir)',
+          seconds: voice.seconds,
+          waveform: voice.waveform,
+        };
+      }
+      return {
+        buffer: wavBuffer,
+        mimetype: 'audio/wav',
+        ptt: false,
+        lang: detectedLang,
+        voiceLabel: 'Studio Male (Fenrir)',
+      };
+    } catch {
+      // Fall through cleanly to pitch-shaped Google TTS fallback
+    }
+  }
+
+  const fallbackLang = langHint || (/[\u0600-\u06FF]/.test(clean) ? 'ur' : 'en-GB');
+  const chunks = splitTtsChunks(clean, 180);
+  const audioParts: Buffer[] = [];
+
+  for (const chunk of chunks) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(
+      chunk
+    )}&tl=${encodeURIComponent(fallbackLang)}&client=tw-ob`;
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      throw new Error(`TTS2 speech service returned HTTP ${res.status}`);
+    }
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength > 0) {
+      audioParts.push(Buffer.from(arr));
+    }
+  }
+
+  if (audioParts.length === 0) {
+    throw new Error('Could not synthesize TTS2 voice audio for that text.');
+  }
+
+  if (await isFfmpegAvailable()) {
+    const bin = resolveFfmpegBin();
+    const tmpDir = os.tmpdir();
+    const id = `fkmd_tts2_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const partPaths: string[] = [];
+    const concatPath = path.join(tmpDir, `${id}_list.txt`);
+    const deepMp3Path = path.join(tmpDir, `${id}_deep.mp3`);
+
+    try {
+      for (let i = 0; i < audioParts.length; i += 1) {
+        const p = path.join(tmpDir, `${id}_p${i}.mp3`);
+        await fs.promises.writeFile(p, audioParts[i]);
+        partPaths.push(p);
+      }
+      let inputArgs: string[];
+      if (partPaths.length === 1) {
+        inputArgs = ['-i', partPaths[0]];
+      } else {
+        await fs.promises.writeFile(
+          concatPath,
+          partPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+          'utf-8'
+        );
+        inputArgs = ['-f', 'concat', '-safe', '0', '-i', concatPath];
+      }
+      // Distinct deeper studio cadence (~0.86x pitch shift with tempo compensation)
+      await execFileAsync(
+        bin,
+        [
+          '-y',
+          ...inputArgs,
+          '-vn',
+          '-af',
+          'asetrate=24000*0.86,aresample=48000,atempo=1.14,bass=g=4:f=140',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '128k',
+          deepMp3Path,
+        ],
+        { timeout: 15000 }
+      );
+      const deepMp3 = await fs.promises.readFile(deepMp3Path);
+      const voice = await convertAudioPartsToWhatsAppVoice([deepMp3], 'mp3');
+      return {
+        buffer: voice.buffer,
+        mimetype: 'audio/ogg; codecs=opus',
+        ptt: true,
+        lang: fallbackLang,
+        voiceLabel: 'Deep Studio Voice',
+        seconds: voice.seconds,
+        waveform: voice.waveform,
+      };
+    } catch {
+      const voice = await convertAudioPartsToWhatsAppVoice(audioParts, 'mp3');
+      return {
+        buffer: voice.buffer,
+        mimetype: 'audio/ogg; codecs=opus',
+        ptt: true,
+        lang: fallbackLang,
+        voiceLabel: 'Alternate Voice',
+        seconds: voice.seconds,
+        waveform: voice.waveform,
+      };
+    } finally {
+      await Promise.all([
+        ...partPaths.map((p) => fs.promises.unlink(p).catch(() => {})),
+        fs.promises.unlink(concatPath).catch(() => {}),
+        fs.promises.unlink(deepMp3Path).catch(() => {}),
+      ]);
+    }
+  }
+
+  return {
+    buffer: audioParts[0],
+    mimetype: 'audio/mpeg',
+    ptt: false,
+    lang: fallbackLang,
+    voiceLabel: 'Alternate Voice',
+  };
+}
+
 
 

@@ -173,6 +173,46 @@ export async function synthesizePakistaniFemaleTts(rawText: string): Promise<Buf
   return Buffer.from(base64Audio, 'base64');
 }
 
+export async function synthesizeAlternateMaleTts(rawText: string): Promise<Buffer> {
+  const ai = getGeminiClient();
+  const cleanText = rawText.trim().slice(0, 650);
+  if (!cleanText) {
+    throw new Error('Text is required for TTS2 synthesis.');
+  }
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-3.8-flash-tts',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: cleanText,
+            speechMetadata: {
+              style:
+                'Confident, deep, clear male narrator voice fluent in Urdu, Roman Urdu, Arabic, and English with crisp studio articulation',
+            },
+          },
+        ],
+      },
+    ],
+    config: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: 'Fenrir' },
+        },
+      },
+    },
+  });
+
+  const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!base64Audio) {
+    throw new Error('Gemini TTS2 did not return audio data.');
+  }
+  return Buffer.from(base64Audio, 'base64');
+}
+
 async function runGeminiTextTask(systemInstruction: string, prompt: string): Promise<string> {
   const ai = getGeminiClient();
   const cleanPrompt = prompt.slice(0, 12_000);

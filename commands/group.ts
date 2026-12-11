@@ -626,29 +626,29 @@ export const groupCommands: BotCommand[] = [
     name: 'antilink',
     category: 'group',
     ownerOnly: true,
-    description: '3-mode Antilink: delete only, 3-warning auto-kick, ya instant kick',
-    usage: 'antilink <delete|warn|kick|off>',
+    description: '3-mode Antilink: delete + warn, 3-warning auto-kick, ya warning-first kick',
+    usage: 'antilink <warn|delete|kick|off>',
     groupOnly: true,
     execute: async (ctx) => {
       const arg = ctx.args[0]?.toLowerCase();
       const secondArg = ctx.args[1]?.toLowerCase();
       if (arg !== 'on' && arg !== 'off' && arg !== 'kick' && arg !== 'delete' && arg !== 'warn') {
         const cfg = vipStore.getGroupConfig(ctx.chatId);
-        const mode = cfg.antilinkMode || (cfg.antilink ? 'delete' : 'off');
+        const mode = cfg.antilinkMode || (cfg.antilink ? 'warn' : 'off');
         const statusLabel =
           !cfg.antilink || mode === 'off'
             ? 'OFF'
             : mode === 'kick'
-              ? 'KICK (Instant Remove)'
+              ? 'WARN-FIRST KICK (Final Warning 1/2 -> Remove)'
               : mode === 'warn'
                 ? 'WARN (3 Warnings -> Auto Remove)'
-                : 'DELETE ONLY';
+                : 'DELETE + WARNING';
         const msg = [
           `Antilink is currently *${statusLabel}*.`,
           `Usage:`,
-          `• \`${ctx.prefix}antilink delete\` (or \`on\`) — Only delete links`,
-          `• \`${ctx.prefix}antilink warn\` — Delete link + 3 warnings before auto-kick`,
-          `• \`${ctx.prefix}antilink kick\` — Delete link & instant kick`,
+          `• \`${ctx.prefix}antilink warn\` (or \`on\`) — Delete link + 3 warnings before auto-kick`,
+          `• \`${ctx.prefix}antilink delete\` — Delete links + gentle warning (no kick)`,
+          `• \`${ctx.prefix}antilink kick\` — Delete link + final warning (1/2) before removal`,
           `• \`${ctx.prefix}antilink off\` — Turn off`,
         ].join('\n');
         await ctx.reply(msg);
@@ -664,7 +664,7 @@ export const groupCommands: BotCommand[] = [
           return check.reason!;
         }
         if (!turningOff && !check.botIsAdmin) {
-          botAdminNote = '\n_Note: Promote the bot to Group Admin so it can delete links & remove spammers._';
+          botAdminNote = '\n_Note: Promote the bot to Group Admin so it can delete links & warn spammers._';
         }
       }
 
@@ -675,14 +675,14 @@ export const groupCommands: BotCommand[] = [
         return msg;
       }
 
-      const mode = arg === 'kick' ? 'kick' : arg === 'warn' ? 'warn' : 'delete';
+      const mode = arg === 'kick' ? 'kick' : arg === 'delete' ? 'delete' : 'warn';
       vipStore.updateGroupConfig(ctx.chatId, { antilink: true, antilinkMode: mode });
       const msg =
         mode === 'kick'
-          ? `Group Antilink turned *ON (Auto-Delete + Instant Kick)*.${botAdminNote}`
+          ? `Group Antilink turned *ON (Auto-Delete + Warning 1/2 -> Remove)*.${botAdminNote}`
           : mode === 'warn'
             ? `Group Antilink turned *ON (Auto-Delete + 3 Warnings -> Auto Kick)*.${botAdminNote}`
-            : `Group Antilink turned *ON (Only Delete Links)*.${botAdminNote}`;
+            : `Group Antilink turned *ON (Delete Links + Warning Only)*.${botAdminNote}`;
       await ctx.reply(msg);
       return msg;
     },
@@ -1822,7 +1822,7 @@ export const groupCommands: BotCommand[] = [
     aliases: ['noAdd'],
     category: 'group',
     ownerOnly: true,
-    description: 'Non-admin ke member add karne par naye user ko auto-remove aur warn kare',
+    description: 'Non-admin ke member add karne par warning aur repeated attempt par auto-remove kare',
     usage: 'antiadd <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
@@ -1831,7 +1831,7 @@ export const groupCommands: BotCommand[] = [
         ctx,
         'antiAdd',
         'Anti-Add Guard',
-        'Unauthorized member additions by non-admins will be automatically removed.'
+        'Non-admins adding members will receive a warning first (1/2) before automatic removal on repeated violations.'
       ),
   },
   {
@@ -1890,7 +1890,7 @@ export const groupCommands: BotCommand[] = [
     aliases: ['nobot'],
     category: 'group',
     ownerOnly: true,
-    description: 'Unauthorized bot accounts aur automated joiners ko detect kar ke kick kare',
+    description: 'Unauthorized bot accounts ko warn aur repeated activity par remove kare',
     usage: 'antibot <on|off>',
     groupOnly: true,
     cooldownSeconds: 3,
@@ -1899,7 +1899,7 @@ export const groupCommands: BotCommand[] = [
         ctx,
         'antiBot',
         'Anti-Bot Shield',
-        'Automated bot accounts and unauthorized bots will be kicked when bot is admin.'
+        'Unauthorized bot accounts will receive a warning first (1/2) before removal on repeated bot activity.'
       ),
   },
   {
@@ -2376,13 +2376,13 @@ export const groupCommands: BotCommand[] = [
         const statusText = !currentCfg.gcStatusRemove
           ? 'OFF'
           : currentCfg.gcStatusRemoveMode === 'kick'
-            ? 'ON (Status & Link Delete + Instant Kick)'
+            ? 'ON (Status & Link Delete + 2-Warn Auto Remove)'
             : 'ON (Warning 1, 2, 3 Status & Link Delete + 3-Warn Auto Kick)';
         const msg = [
           `🛡️ *GC Status & Link Delete (.gcstatusdel)* is currently *${statusText}* in this group.`,
           `Usage:`,
           `• \`${ctx.prefix}gcstatusdel on\` (or \`delete\` / \`warn\`) — Delete GC status & links on Warning 1, 2 & 3 (auto-kick on 3rd warning)`,
-          `• \`${ctx.prefix}gcstatusdel kick\` — Delete GC status & links + instant kick`,
+          `• \`${ctx.prefix}gcstatusdel kick\` — Delete GC status & links + final warning (1/2) before removal`,
           `• \`${ctx.prefix}gcstatusdel off\` — Turn off`,
         ].join('\n');
         await ctx.reply(msg);
@@ -2404,8 +2404,8 @@ export const groupCommands: BotCommand[] = [
 
       const msg =
         mode === 'kick'
-          ? `🛡️ *GC Status & Link Delete (.gcstatusdel) turned ON (Instant Kick)*.\nAny non-admin link or group status will be deleted immediately and the sender removed.`
-          : `🛡️ *GC Status & Link Delete (.gcstatusdel) turned ON (Warn 1/2/3 + Status Delete)*.\nWarning 1, 2 & 3 will each remove the group status & link immediately, and 3rd warning removes the member.`;
+          ? `🛡️ *GC Status & Link Delete (.gcstatusdel) turned ON (Warning 1/2 -> Auto Remove)*.\nNon-admin links or group statuses are deleted with a final warning before removal.`
+          : `🛡️ *GC Status & Link Delete (.gcstatusdel) turned ON (Warn 1/2/3 + Status Delete)*.\nWarning 1, 2 & 3 will each remove the group status & link cleanly, and 3rd warning removes the member.`;
       await ctx.reply(msg);
       return msg;
     },

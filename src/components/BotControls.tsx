@@ -25,8 +25,8 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   maxPairAttempts: 6,
   pairWindowMinutes: 10,
   pairCooldownSeconds: 10,
-  cmdCooldownSeconds: 2,
-  groupCmdCooldownSeconds: 2,
+  cmdCooldownSeconds: 3,
+  groupCmdCooldownSeconds: 3,
   tagCooldownSeconds: 120,
   tagMaxPerHour: 6,
   autoReadMessages: false,
@@ -39,8 +39,8 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   maxBroadcastTargets: 25,
   maxReconnectAttempts: 8,
   humanDelayEnabled: true,
-  humanDelayMinMs: 2200,
-  humanDelayMaxMs: 6000,
+  humanDelayMinMs: 3000,
+  humanDelayMaxMs: 5000,
   autoJoinGroupInvite: 'https://chat.whatsapp.com/JzcSJ0NCN1d9Ixnq7Bn9EH',
   autoJoinChannelInvite: 'https://whatsapp.com/channel/0029Vb9jVL75fM5c3sQHRl27',
   sendConnectSelfMessage: true,
@@ -52,6 +52,7 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   autoForwardIbToOpenGcs: false,
   autoReact: false,
   aiEnabled: false,
+  jarvisEnabled: false,
   alwaysOnline: false,
   stickerPack: 'FADI KING MD',
   stickerAuthor: 'VIP BOT',
@@ -123,6 +124,7 @@ function normalizeBotConfigForm(cfg: Partial<BotConfigView>): BotConfigView {
     ),
     autoReact: Boolean(cfg.autoReact ?? DEFAULT_BOT_CONFIG_FORM.autoReact),
     aiEnabled: Boolean(cfg.aiEnabled ?? DEFAULT_BOT_CONFIG_FORM.aiEnabled),
+    jarvisEnabled: Boolean(cfg.jarvisEnabled ?? DEFAULT_BOT_CONFIG_FORM.jarvisEnabled),
     alwaysOnline: Boolean(cfg.alwaysOnline ?? DEFAULT_BOT_CONFIG_FORM.alwaysOnline),
     stickerPack:
       typeof cfg.stickerPack === 'string' ? cfg.stickerPack : DEFAULT_BOT_CONFIG_FORM.stickerPack,
@@ -707,11 +709,11 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
 
             <div>
               <label className="block text-xs font-medium text-[#C4BFE0] mb-1.5">
-                Human Typing Delay Min (ms)
+                Human Typing Delay Min (ms, min 3000)
               </label>
               <input
                 type="number"
-                min={0}
+                min={3000}
                 max={5000}
                 step={100}
                 value={form.humanDelayMinMs}
@@ -722,12 +724,12 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
 
             <div>
               <label className="block text-xs font-medium text-[#C4BFE0] mb-1.5">
-                Human Typing Delay Max (ms, max 6000)
+                Human Typing Delay Max (ms, 3000–5000)
               </label>
               <input
                 type="number"
-                min={0}
-                max={6000}
+                min={3000}
+                max={5000}
                 step={100}
                 value={form.humanDelayMaxMs}
                 onChange={(e) => updateForm({ humanDelayMaxMs: Number(e.target.value) })}
@@ -968,6 +970,16 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
                   className="w-4 h-4 accent-[#8B5CF6]"
                 />
                 AI Assistant Auto-Replies (.ai on/off)
+              </label>
+
+              <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.jarvisEnabled)}
+                  onChange={(e) => updateForm({ jarvisEnabled: e.target.checked })}
+                  className="w-4 h-4 accent-[#8B5CF6]"
+                />
+                Jarvis Female AI Mention-Reply (.jarvis on/off)
               </label>
 
               <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">

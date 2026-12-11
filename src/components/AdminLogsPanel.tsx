@@ -148,7 +148,7 @@ export function AdminLogsPanel({ status, adminToken, onRefresh }: AdminLogsPanel
         <div className="pt-4 border-t border-white/[0.07] flex items-start gap-2.5 text-xs text-[#A9A2C8]">
           <ShieldAlert className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" />
           <div className="font-mono tabular-nums">
-            Anti-Ban Guardrails: Pair CD {config?.pairCooldownSeconds ?? 10}s · Cmd CD {config?.cmdCooldownSeconds ?? 2}s / Grp {config?.groupCmdCooldownSeconds ?? 2}s · Broadcast {config?.broadcastDelayMinMs ?? 3800}–{config?.broadcastDelayMaxMs ?? 7200}ms · HumanDelay {config?.humanDelayEnabled ? `${config?.humanDelayMinMs ?? 900}–${config?.humanDelayMaxMs ?? 2100}ms` : 'OFF'} · AI {config?.aiEnabled ? 'ON' : 'OFF'} · AutoReact {config?.autoReact ? 'ON' : 'OFF'}
+            Anti-Ban Guardrails: Pair CD {config?.pairCooldownSeconds ?? 10}s · Cmd CD {config?.cmdCooldownSeconds ?? 3}s / Grp {config?.groupCmdCooldownSeconds ?? 3}s · Broadcast {config?.broadcastDelayMinMs ?? 3800}–{config?.broadcastDelayMaxMs ?? 7200}ms · HumanDelay {config?.humanDelayEnabled ? `${config?.humanDelayMinMs ?? 3000}–${config?.humanDelayMaxMs ?? 5000}ms` : 'OFF'} · AI {config?.aiEnabled ? 'ON' : 'OFF'} · AutoReact {config?.autoReact ? 'ON' : 'OFF'}
           </div>
         </div>
       </section>
