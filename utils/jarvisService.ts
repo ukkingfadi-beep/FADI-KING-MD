@@ -12,7 +12,8 @@ import { logger } from './logger.ts';
 import { convertAudioPartsToWhatsAppVoice, isFfmpegAvailable } from './mediaHelper.ts';
 import { maskApiKeyPreview, resolveElevenLabsApiKey } from './voiceChanger.ts';
 
-export const DEFAULT_JARVIS_FEMALE_VOICE_ID = 'EXAVITQu4vr4xnSDxMaL'; // Sarah / Aria (Real Female Voice)
+export const DEFAULT_JARVIS_FEMALE_VOICE_ID = 'JGFeNeKX2sDSABCaHyv9'; // Requested Urdu/Female Voice ID
+export const PREMADE_FEMALE_FALLBACK_VOICE_ID = 'EXAVITQu4vr4xnSDxMaL'; // Premade female fallback if account plan blocks library voices
 
 export function resolveJarvisVoiceId(): string {
   const candidates = [
@@ -279,14 +280,14 @@ export async function synthesizeJarvisFemaleVoice(
       let res = await callElevenLabsTtsApi(speechText, preferredVoiceId, elevenKey);
       if (
         (res.status === 402 || res.status === 404) &&
-        preferredVoiceId !== DEFAULT_JARVIS_FEMALE_VOICE_ID
+        preferredVoiceId !== PREMADE_FEMALE_FALLBACK_VOICE_ID
       ) {
         logger.warn(
           'jarvis',
-          `ElevenLabs voice ${preferredVoiceId} returned HTTP ${res.status}; retrying with premade female voice ${DEFAULT_JARVIS_FEMALE_VOICE_ID}`
+          `ElevenLabs voice ${preferredVoiceId} returned HTTP ${res.status}; retrying with premade female voice ${PREMADE_FEMALE_FALLBACK_VOICE_ID}`
         );
-        usedVoiceId = DEFAULT_JARVIS_FEMALE_VOICE_ID;
-        res = await callElevenLabsTtsApi(speechText, DEFAULT_JARVIS_FEMALE_VOICE_ID, elevenKey);
+        usedVoiceId = PREMADE_FEMALE_FALLBACK_VOICE_ID;
+        res = await callElevenLabsTtsApi(speechText, PREMADE_FEMALE_FALLBACK_VOICE_ID, elevenKey);
       }
 
       if (res.status === 429) {
