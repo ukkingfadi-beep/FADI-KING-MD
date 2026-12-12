@@ -1270,7 +1270,7 @@ export const ownerCommands: BotCommand[] = [
     category: 'owner',
     ownerOnly: true,
     description: 'Jarvis Female AI (Pakistani Urdu text + real female voice note on every incoming message) ko ON/OFF kare',
-    usage: 'jarvis <on|off|status>',
+    usage: 'jarvis <on|off|text|voice|both|status>',
     execute: async (ctx) => {
       if (!ctx.isActivePairedUser) {
         const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}jarvis\` can only be executed by the user who has actively paired this bot.`;
@@ -1279,21 +1279,54 @@ export const ownerCommands: BotCommand[] = [
       }
 
       const arg = ctx.args[0]?.toLowerCase() || '';
+      const arg1 = ctx.args[1]?.toLowerCase() || '';
       const cfg = loadConfig();
       const summary = getJarvisStatusSummary();
 
+      const formatModeLabel = (mode: string) =>
+        mode === 'text_only'
+          ? 'Text Output Only'
+          : mode === 'voice_only'
+            ? 'Voice Output Only'
+            : 'Both Text & Voice';
+
+      const requestedMode =
+        arg === 'text' || arg === 'text_only'
+          ? 'text_only'
+          : arg === 'voice' || arg === 'voice_only'
+            ? 'voice_only'
+            : arg === 'both'
+              ? 'both'
+              : arg === 'mode'
+                ? arg1 === 'text' || arg1 === 'text_only'
+                  ? 'text_only'
+                  : arg1 === 'voice' || arg1 === 'voice_only'
+                    ? 'voice_only'
+                    : arg1 === 'both'
+                      ? 'both'
+                      : null
+                : null;
+
+      if (requestedMode) {
+        const updated = saveConfig({ jarvisOutputMode: requestedMode });
+        logger.info('jarvis', `Jarvis Output Mode set to ${requestedMode} by +${ctx.senderNumber || 'owner'}`);
+        const msg = `🎙️ *Jarvis Output Mode Updated*\n• Output Mode: *${formatModeLabel(updated.jarvisOutputMode)}* (persisted in database)`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
       if (arg === 'on' || arg === 'off') {
         const enabled = arg === 'on';
-        saveConfig({ jarvisEnabled: enabled });
+        const updated = saveConfig({ jarvisEnabled: enabled });
         logger.info('jarvis', `Jarvis Female AI turned ${enabled ? 'ON' : 'OFF'} by +${ctx.senderNumber || 'owner'}`);
         const msg = enabled
           ? [
               `🎙️ *Jarvis Female AI turned ON*`,
               `• Trigger: Every incoming message in groups & chats (ignores bot echoes & dot commands)`,
               `• Language: Pakistani Urdu (Roman Urdu / Urdu script)`,
+              `• Output Mode: *${formatModeLabel(updated.jarvisOutputMode)}*`,
               `• Text Engine: ${summary.geminiReady ? 'Gemini AI Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
               `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Gemini Female Voice Fallback' : '⚠️ Missing Voice API Key'}`,
-              `• Output: Pakistani Urdu text reply + realistic female WhatsApp voice note`,
             ].join('\n')
           : `🎙️ *Jarvis Female AI turned OFF*\nJarvis auto-replies and female voice notes are now paused (persisted in database).`;
         await ctx.reply(msg);
@@ -1303,14 +1336,15 @@ export const ownerCommands: BotCommand[] = [
       const msg = [
         `🎙️ *Jarvis Female AI (Pakistani Urdu)*`,
         `• Status: *${cfg.jarvisEnabled ? 'ON' : 'OFF'}*`,
+        `• Output Mode: *${formatModeLabel(cfg.jarvisOutputMode)}*`,
         `• Trigger: Every incoming message (no @mention required)`,
-        `• Gemini AI Key: ${summary.geminiReady ? '✅ Configured' : '❌ Not Set'}`,
+        `• Gemini AI Key: ${summary.geminiReady ? `✅ Configured (\`${summary.geminiPreview}\`)` : '❌ Not Set'}`,
         `• ElevenLabs Key: ${summary.elevenLabsReady ? `✅ Configured (\`${summary.elevenLabsPreview}\`)` : '❌ Not Set (Gemini TTS fallback)'}`,
         `• Female Voice ID: \`${summary.voiceId}\``,
         '',
         `Usage:`,
-        `• \`${ctx.prefix}jarvis on\` — Enable Jarvis Pakistani Urdu replies + female voice notes`,
-        `• \`${ctx.prefix}jarvis off\` — Disable Jarvis auto-replies`,
+        `• \`${ctx.prefix}jarvis on\` / \`off\` — Enable or disable Jarvis`,
+        `• \`${ctx.prefix}jarvis text\` / \`voice\` / \`both\` — Set strict output mode`,
       ].join('\n');
       await ctx.reply(msg);
       return msg;

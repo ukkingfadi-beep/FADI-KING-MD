@@ -7,6 +7,7 @@ import {
   getEffectivePaidUsers,
   isValidPhone,
   loadConfig,
+  normalizeJarvisOutputMode,
   normalizePhone,
   parsePaidUserEntries,
   saveConfig,
@@ -67,6 +68,10 @@ import {
   type ReportActionType,
 } from './utils/reportStore.ts';
 import { vipStore, type VipTier } from './utils/vipStore.ts';
+import {
+  DEFAULT_JARVIS_FEMALE_VOICE_ID,
+  getJarvisStatusSummary,
+} from './utils/jarvisService.ts';
 
 // Global process crash protection so a single async error never kills the bot
 process.on('uncaughtException', (err) => {
@@ -480,6 +485,101 @@ async function startServer(): Promise<void> {
   // PROTECTED ADMIN PANEL ENDPOINTS (Require Valid Admin Session Token)
   // ============================================================================
 
+  const stripKeyQuotes = (value: unknown): string => {
+    const trimmed = String(value ?? '').trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  };
+
+  const buildAdminAiSettingsPayload = () => {
+    const cfg = loadConfig();
+    const summary = getJarvisStatusSummary();
+    const dbStatus = getDatabaseStatus();
+    const runtimeKeys = vipStore.getRuntimeApiKeys();
+    return {
+      geminiConfigured: summary.geminiReady,
+      geminiPreview: summary.geminiPreview,
+      geminiSource: summary.geminiSource,
+      elevenLabsConfigured: summary.elevenLabsReady,
+      elevenLabsPreview: summary.elevenLabsPreview,
+      elevenLabsSource: summary.elevenLabsSource,
+      elevenLabsVoiceId: summary.voiceId || DEFAULT_JARVIS_FEMALE_VOICE_ID,
+      voiceIdSource: summary.voiceIdSource,
+      jarvisOutputMode: cfg.jarvisOutputMode || 'both',
+      jarvisEnabled: Boolean(cfg.jarvisEnabled),
+      aiEnabled: Boolean(cfg.aiEnabled),
+      dbEngine: dbStatus.engine,
+      persistentVolumeMounted: dbStatus.persistentVolumeMounted,
+      railwayApiConfigured: Boolean(
+        process.env.RAILWAY_API_TOKEN &&
+          process.env.RAILWAY_PROJECT_ID &&
+          process.env.RAILWAY_ENVIRONMENT_ID &&
+          process.env.RAILWAY_SERVICE_ID
+      ),
+      updatedAt: runtimeKeys.updatedAt || null,
+    };
+  };
+
+  const syncVariablesToRailway = async (
+    variables: Record<string, string>
+  ): Promise<{ synced: boolean; message?: string }> => {
+    const token = process.env.RAILWAY_API_TOKEN?.trim();
+    const projectId = process.env.RAILWAY_PROJECT_ID?.trim();
+    const environmentId = process.env.RAILWAY_ENVIRONMENT_ID?.trim();
+    const serviceId = process.env.RAILWAY_SERVICE_ID?.trim();
+    const keys = Object.keys(variables);
+    if (!token || !projectId || !environmentId || !serviceId || keys.length === 0) {
+      return { synced: false };
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const response = await fetch('https://backboard.railway.com/graphql/v2', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          query:
+            'mutation VariableCollectionUpsert($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }',
+          variables: {
+            input: {
+              projectId,
+              environmentId,
+              serviceId,
+              variables,
+              skipDeploys: true,
+            },
+          },
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!response.ok) {
+        return { synced: false, message: `Railway API returned HTTP ${response.status}` };
+      }
+      const payload = (await response.json()) as { errors?: Array<{ message?: string }> };
+      if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+        return {
+          synced: false,
+          message: payload.errors[0]?.message || 'Railway variable sync rejected.',
+        };
+      }
+      return { synced: true, message: 'Synced to Railway environment variables.' };
+    } catch (err) {
+      return {
+        synced: false,
+        message: err instanceof Error ? err.message : 'Railway sync unavailable.',
+      };
+    }
+  };
+
   app.get('/api/bot/status', requireAdmin, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const cfg = loadConfig();
@@ -529,6 +629,7 @@ async function startServer(): Promise<void> {
         autoReact: cfg.autoReact,
         aiEnabled: cfg.aiEnabled,
         jarvisEnabled: cfg.jarvisEnabled,
+        jarvisOutputMode: cfg.jarvisOutputMode || 'both',
         alwaysOnline: cfg.alwaysOnline,
         stickerPack: cfg.stickerPack,
         stickerAuthor: cfg.stickerAuthor,
@@ -542,6 +643,7 @@ async function startServer(): Promise<void> {
         paidUsers: cfg.paidUsers,
         effectivePaidUsers: getEffectivePaidUsers(cfg),
       },
+      aiSettings: buildAdminAiSettingsPayload(),
       database: getDatabaseStatus(),
       stats: {
         serverOnline: true,
@@ -556,6 +658,137 @@ async function startServer(): Promise<void> {
       logs: logger.getRecent(40),
       pairingLogs: vipStore.getPairingLogs(25),
       blockedKeys: pairingRateLimiter.getActiveBlocks(),
+    });
+  });
+
+  app.get('/api/admin/ai-settings', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    return res.json({
+      ok: true,
+      aiSettings: buildAdminAiSettingsPayload(),
+    });
+  });
+
+  app.post('/api/admin/ai-settings', requireAdmin, async (req, res) => {
+    const body = req.body || {};
+    const prevCfg = loadConfig();
+
+    const clearGemini = Boolean(body.clearGeminiApiKey);
+    const clearElevenLabs = Boolean(body.clearElevenLabsApiKey);
+    const clearVoiceId = Boolean(body.clearElevenLabsVoiceId);
+
+    const rawGemini = typeof body.geminiApiKey === 'string' ? stripKeyQuotes(body.geminiApiKey) : '';
+    const rawElevenLabs =
+      typeof body.elevenLabsApiKey === 'string' ? stripKeyQuotes(body.elevenLabsApiKey) : '';
+    const rawVoiceId =
+      typeof body.elevenLabsVoiceId === 'string' ? stripKeyQuotes(body.elevenLabsVoiceId) : '';
+
+    if (!clearGemini && rawGemini) {
+      if (rawGemini.length < 12 || /\s/.test(rawGemini)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'GEMINI_API_KEY must be at least 12 characters with no spaces.',
+        });
+      }
+    }
+    if (!clearElevenLabs && rawElevenLabs) {
+      if (rawElevenLabs.length < 12 || /\s/.test(rawElevenLabs)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'ELEVENLABS_API_KEY must be at least 12 characters with no spaces.',
+        });
+      }
+    }
+    if (!clearVoiceId && rawVoiceId) {
+      if (!/^[A-Za-z0-9_-]{10,60}$/.test(rawVoiceId)) {
+        return res.status(400).json({
+          ok: false,
+          error:
+            'ELEVENLABS_VOICE_ID must be 10–60 alphanumeric, hyphen, or underscore characters.',
+        });
+      }
+    }
+
+    const keyPatch: {
+      geminiApiKey?: string | null;
+      elevenLabsApiKey?: string | null;
+      elevenLabsVoiceId?: string | null;
+    } = {};
+
+    if (clearGemini) {
+      keyPatch.geminiApiKey = null;
+    } else if (rawGemini) {
+      keyPatch.geminiApiKey = rawGemini;
+    }
+
+    if (clearElevenLabs) {
+      keyPatch.elevenLabsApiKey = null;
+    } else if (rawElevenLabs) {
+      keyPatch.elevenLabsApiKey = rawElevenLabs;
+    }
+
+    if (clearVoiceId) {
+      keyPatch.elevenLabsVoiceId = null;
+    } else if (rawVoiceId) {
+      keyPatch.elevenLabsVoiceId = rawVoiceId;
+    }
+
+    if (Object.keys(keyPatch).length > 0) {
+      vipStore.setRuntimeApiKeys(keyPatch);
+    }
+
+    const cfgPatch: Partial<ReturnType<typeof loadConfig>> = {};
+    if (body.jarvisOutputMode !== undefined) {
+      cfgPatch.jarvisOutputMode = normalizeJarvisOutputMode(
+        body.jarvisOutputMode,
+        prevCfg.jarvisOutputMode
+      );
+    }
+    if (typeof body.jarvisEnabled === 'boolean') {
+      cfgPatch.jarvisEnabled = body.jarvisEnabled;
+    }
+    if (typeof body.aiEnabled === 'boolean') {
+      cfgPatch.aiEnabled = body.aiEnabled;
+    }
+
+    const updatedConfig = Object.keys(cfgPatch).length > 0 ? saveConfig(cfgPatch) : loadConfig();
+    await flushDatabaseWrites(1200);
+
+    const railwayVars: Record<string, string> = {};
+    if (keyPatch.geminiApiKey && typeof keyPatch.geminiApiKey === 'string') {
+      railwayVars.GEMINI_API_KEY = keyPatch.geminiApiKey;
+    }
+    if (keyPatch.elevenLabsApiKey && typeof keyPatch.elevenLabsApiKey === 'string') {
+      railwayVars.ELEVENLABS_API_KEY = keyPatch.elevenLabsApiKey;
+    }
+    if (keyPatch.elevenLabsVoiceId && typeof keyPatch.elevenLabsVoiceId === 'string') {
+      railwayVars.ELEVENLABS_VOICE_ID = keyPatch.elevenLabsVoiceId;
+      railwayVars.ELEVENLABS_FEMALE_VOICE_ID = keyPatch.elevenLabsVoiceId;
+    }
+    if (cfgPatch.jarvisOutputMode !== undefined) {
+      railwayVars.JARVIS_OUTPUT_MODE = updatedConfig.jarvisOutputMode;
+    }
+    if (cfgPatch.jarvisEnabled !== undefined) {
+      railwayVars.JARVIS_ENABLED = String(updatedConfig.jarvisEnabled);
+    }
+    if (cfgPatch.aiEnabled !== undefined) {
+      railwayVars.AI_ENABLED = String(updatedConfig.aiEnabled);
+    }
+
+    const railwaySync = await syncVariablesToRailway(railwayVars);
+
+    const aiSettings = buildAdminAiSettingsPayload();
+    logger.info(
+      'aiSettings',
+      `Admin updated AI configuration (outputMode=${aiSettings.jarvisOutputMode}, jarvis=${aiSettings.jarvisEnabled}, ai=${aiSettings.aiEnabled}, gemini=${aiSettings.geminiSource}, elevenLabs=${aiSettings.elevenLabsSource}, voiceId=${aiSettings.elevenLabsVoiceId})`
+    );
+
+    return res.json({
+      ok: true,
+      aiSettings,
+      config: updatedConfig,
+      railwaySynced: railwaySync.synced,
+      railwayMessage: railwaySync.message,
     });
   });
 
@@ -712,6 +945,10 @@ async function startServer(): Promise<void> {
       autoReact: typeof body.autoReact === 'boolean' ? body.autoReact : undefined,
       aiEnabled: typeof body.aiEnabled === 'boolean' ? body.aiEnabled : undefined,
       jarvisEnabled: typeof body.jarvisEnabled === 'boolean' ? body.jarvisEnabled : undefined,
+      jarvisOutputMode:
+        body.jarvisOutputMode !== undefined
+          ? normalizeJarvisOutputMode(body.jarvisOutputMode, prevCfg.jarvisOutputMode)
+          : undefined,
       alwaysOnline: typeof body.alwaysOnline === 'boolean' ? body.alwaysOnline : undefined,
       stickerPack: typeof body.stickerPack === 'string' ? body.stickerPack : undefined,
       stickerAuthor: typeof body.stickerAuthor === 'string' ? body.stickerAuthor : undefined,

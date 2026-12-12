@@ -1,5 +1,4 @@
 import { GoogleGenAI } from '@google/genai';
-import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { isGeminiConfigured, resolveGeminiApiKey, synthesizePakistaniFemaleTts } from './geminiService.ts';
 import {
   extractContextInfo,
@@ -10,25 +9,33 @@ import {
 } from './jidHelper.ts';
 import { logger } from './logger.ts';
 import { convertAudioPartsToWhatsAppVoice, isFfmpegAvailable } from './mediaHelper.ts';
+import { getInitialEnvRuntimeKeys, vipStore } from './vipStore.ts';
 import { maskApiKeyPreview, resolveElevenLabsApiKey } from './voiceChanger.ts';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 
 export const DEFAULT_JARVIS_FEMALE_VOICE_ID = 'JGFeNeKX2sDSABCaHyv9'; // Requested Urdu/Female Voice ID
 export const PREMADE_FEMALE_FALLBACK_VOICE_ID = 'EXAVITQu4vr4xnSDxMaL'; // Premade female fallback if account plan blocks library voices
 
+function isValidVoiceIdCandidate(raw?: string | null): raw is string {
+  const clean = String(raw || '').trim();
+  return Boolean(
+    clean &&
+      clean !== 'YOUR_VOICE_ID' &&
+      !clean.startsWith('MY_') &&
+      /^[A-Za-z0-9_-]{10,60}$/.test(clean)
+  );
+}
+
 export function resolveJarvisVoiceId(): string {
+  const dbVoiceId = vipStore.getRuntimeApiKeys().elevenLabsVoiceId;
   const candidates = [
+    dbVoiceId,
     process.env.ELEVENLABS_VOICE_ID,
     process.env.ELEVENLABS_FEMALE_VOICE_ID,
   ];
   for (const raw of candidates) {
-    const clean = String(raw || '').trim();
-    if (
-      clean &&
-      clean !== 'YOUR_VOICE_ID' &&
-      !clean.startsWith('MY_') &&
-      /^[A-Za-z0-9_-]{10,60}$/.test(clean)
-    ) {
-      return clean;
+    if (isValidVoiceIdCandidate(raw)) {
+      return raw.trim();
     }
   }
   return DEFAULT_JARVIS_FEMALE_VOICE_ID;
@@ -36,16 +43,50 @@ export function resolveJarvisVoiceId(): string {
 
 export function getJarvisStatusSummary(): {
   geminiReady: boolean;
+  geminiPreview: string;
+  geminiSource: 'database' | 'env' | 'none';
   elevenLabsReady: boolean;
   voiceId: string;
+  voiceIdSource: 'database' | 'env' | 'default';
   elevenLabsPreview: string;
+  elevenLabsSource: 'database' | 'env' | 'none';
 } {
+  const dbKeys = vipStore.getRuntimeApiKeys();
+  const initialEnv = getInitialEnvRuntimeKeys();
   const elKey = resolveElevenLabsApiKey();
+  let gemKey = '';
+  if (isGeminiConfigured()) {
+    try {
+      gemKey = resolveGeminiApiKey();
+    } catch {
+      gemKey = '';
+    }
+  }
+
+  const hasEnvGem = Boolean(
+    (initialEnv.geminiApiKey || process.env.GEMINI_API_KEY || '').trim() &&
+      (initialEnv.geminiApiKey || process.env.GEMINI_API_KEY || '').trim() !== 'MY_GEMINI_API_KEY'
+  );
+  const hasEnvEl = Boolean(
+    (initialEnv.elevenLabsApiKey || process.env.ELEVENLABS_API_KEY || '').trim().length >= 10
+  );
+  const hasEnvVoice =
+    isValidVoiceIdCandidate(initialEnv.elevenLabsVoiceId) ||
+    isValidVoiceIdCandidate(initialEnv.elevenLabsFemaleVoiceId);
+
   return {
-    geminiReady: isGeminiConfigured(),
+    geminiReady: Boolean(gemKey),
+    geminiPreview: gemKey ? maskApiKeyPreview(gemKey) : 'Not Set',
+    geminiSource: dbKeys.geminiApiKey ? 'database' : hasEnvGem ? 'env' : 'none',
     elevenLabsReady: Boolean(elKey),
     voiceId: resolveJarvisVoiceId(),
+    voiceIdSource: isValidVoiceIdCandidate(dbKeys.elevenLabsVoiceId)
+      ? 'database'
+      : hasEnvVoice
+        ? 'env'
+        : 'default',
     elevenLabsPreview: elKey ? maskApiKeyPreview(elKey) : 'Not Set',
+    elevenLabsSource: dbKeys.elevenLabsApiKey ? 'database' : hasEnvEl ? 'env' : 'none',
   };
 }
 

@@ -15,6 +15,28 @@ export type LiveMediaType = 'none' | 'image' | 'video';
 
 export type AlertLevel = 'info' | 'important' | 'urgent';
 
+export type JarvisOutputMode = 'text_only' | 'voice_only' | 'both';
+
+export type KeyConfigSource = 'database' | 'env' | 'default' | 'none';
+
+export interface AdminAiSettingsView {
+  geminiConfigured: boolean;
+  geminiPreview: string | null;
+  geminiSource: KeyConfigSource;
+  elevenLabsConfigured: boolean;
+  elevenLabsPreview: string | null;
+  elevenLabsSource: KeyConfigSource;
+  elevenLabsVoiceId: string;
+  voiceIdSource: KeyConfigSource;
+  jarvisOutputMode: JarvisOutputMode;
+  jarvisEnabled: boolean;
+  aiEnabled: boolean;
+  dbEngine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite';
+  persistentVolumeMounted: boolean;
+  railwayApiConfigured: boolean;
+  updatedAt: string | null;
+}
+
 export interface LiveScreenState {
   active: boolean;
   title: string;
@@ -95,6 +117,7 @@ export interface BotConfigView {
   autoReact: boolean;
   aiEnabled: boolean;
   jarvisEnabled?: boolean;
+  jarvisOutputMode?: JarvisOutputMode;
   alwaysOnline?: boolean;
   stickerPack: string;
   stickerAuthor: string;
@@ -168,6 +191,7 @@ export interface BotStatusResponse {
     persistedSessions: string[];
   };
   config: BotConfigView;
+  aiSettings?: AdminAiSettingsView;
   database?: {
     engine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite';
     dataDir: string;

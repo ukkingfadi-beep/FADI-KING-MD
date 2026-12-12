@@ -107,13 +107,13 @@ function resolveFfmpegBin(): string {
 }
 
 export function resolveElevenLabsApiKey(): string {
-  const envKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-  if (envKey && envKey.length >= 10 && !envKey.startsWith('MY_')) {
-    return envKey;
-  }
   const dbKey = (vipStore.getRuntimeApiKeys().elevenLabsApiKey || '').trim();
   if (dbKey && dbKey.length >= 10 && !dbKey.startsWith('MY_')) {
     return dbKey;
+  }
+  const envKey = (process.env.ELEVENLABS_API_KEY || '').trim();
+  if (envKey && envKey.length >= 10 && !envKey.startsWith('MY_')) {
+    return envKey;
   }
   return '';
 }
@@ -518,10 +518,16 @@ export async function convertVoiceNoteToFemaleVoice(params: {
   }
 
   const { preset, customElevenLabsId } = resolveFemalePreset(params.presetName);
-  const envVoiceOverride = (process.env.ELEVENLABS_FEMALE_VOICE_ID || '').trim();
+  const dbVoiceOverride = (vipStore.getRuntimeApiKeys().elevenLabsVoiceId || '').trim();
+  const envVoiceOverride = (
+    process.env.ELEVENLABS_FEMALE_VOICE_ID ||
+    process.env.ELEVENLABS_VOICE_ID ||
+    ''
+  ).trim();
+  const voiceOverride = dbVoiceOverride || envVoiceOverride;
   const targetElevenLabsVoiceId =
     customElevenLabsId ||
-    (!params.explicitPresetRequested && envVoiceOverride ? envVoiceOverride : preset.elevenLabsId);
+    (!params.explicitPresetRequested && voiceOverride ? voiceOverride : preset.elevenLabsId);
 
   const normalized = await normalizeInputAudioToMp3(params.audioBuffer, params.inputMimeType);
 

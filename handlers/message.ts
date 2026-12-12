@@ -197,6 +197,9 @@ const bannedNoticeCooldown = new Map<string, number>();
 const ownerDeniedNoticeCooldown = new Map<string, number>();
 const autoReactChatCooldown = new Map<string, number>();
 const jarvisChatCooldown = new Map<string, number>();
+const jarvisInFlightChats = new Set<string>();
+const aiAutoReplyChatCooldown = new Map<string, number>();
+const aiAutoReplyInFlightChats = new Set<string>();
 let lastMissingGeminiWarnAt = 0;
 
 function rememberAiBotSentMsgId(id: string | undefined | null): void {
@@ -733,6 +736,10 @@ export async function handleIncomingMessage(
       // while strictly ignoring bot's own messages, newsletters/broadcasts, and dot commands
       const isNewsletterOrBroadcast =
         chatId.endsWith('@newsletter') || chatId.endsWith('@broadcast');
+      const outputMode = cfg.jarvisOutputMode || 'both';
+      const wantsTextOutput = outputMode === 'text_only' || outputMode === 'both';
+      const wantsVoiceOutput = outputMode === 'voice_only' || outputMode === 'both';
+
       if (
         cfg.jarvisEnabled &&
         !isNewsletterOrBroadcast &&
@@ -742,6 +749,9 @@ export async function handleIncomingMessage(
         !isBotOwnAiEcho &&
         body.trim().length > 0
       ) {
+        if (jarvisInFlightChats.has(chatId)) {
+          return;
+        }
         const now = Date.now();
         const lastJarvisAt = jarvisChatCooldown.get(chatId) || 0;
         if (now - lastJarvisAt < 4000) {
@@ -761,10 +771,13 @@ export async function handleIncomingMessage(
           return;
         }
 
+        jarvisInFlightChats.add(chatId);
         try {
           const startedAt = Date.now();
           if (cfg.humanDelayEnabled) {
-            void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+            void sock
+              .sendPresenceUpdate(outputMode === 'voice_only' ? 'recording' : 'composing', chatId)
+              .catch(() => {});
           }
 
           const botJids = await getBotJids(sock);
@@ -818,11 +831,13 @@ export async function handleIncomingMessage(
             isGroup,
           });
 
-          // Synthesize real female voice via ElevenLabs (with Gemini female TTS fallback)
-          const voicePromise = synthesizeJarvisFemaleVoice(jarvisReply).catch((voiceErr) => {
-            logger.warn('jarvis', `Jarvis voice synthesis skipped: ${(voiceErr as Error).message}`);
-            return null;
-          });
+          // Synthesize female voice ONLY when outputMode requires audio (no wasted TTS in text_only mode)
+          const voicePromise = wantsVoiceOutput
+            ? synthesizeJarvisFemaleVoice(jarvisReply).catch((voiceErr) => {
+                logger.warn('jarvis', `Jarvis voice synthesis failed: ${(voiceErr as Error).message}`);
+                return null;
+              })
+            : Promise.resolve(null);
 
           const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
           const elapsed = Date.now() - startedAt;
@@ -845,46 +860,60 @@ export async function handleIncomingMessage(
                 : `@${mentionHandle} ${jarvisReply}`
               : jarvisReply;
 
-          const sentText = await sendWithTimeout(
-            sock,
-            chatId,
-            {
-              text: finalText,
-              ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
-            },
-            { quoted: msg }
-          );
-          if (sentText?.key?.id) {
-            rememberAiBotSentMsgId(sentText.key.id);
-          }
-          if (isGroup) {
-            recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', finalText);
-          }
-
-          const voiceNote = await voicePromise;
-          if (voiceNote && voiceNote.buffer.length > 0) {
-            const sentVoice = await pacedSendMessage(
+          if (wantsTextOutput) {
+            const sentText = await sendWithTimeout(
               sock,
               chatId,
               {
-                audio: voiceNote.buffer,
-                mimetype: voiceNote.mimetype,
-                ptt: true,
-                ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
-                ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
+                text: finalText,
+                ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
               },
               { quoted: msg }
             );
-            if (sentVoice?.key?.id) {
-              markBotGeneratedVoiceMsgId(sentVoice.key.id);
-              rememberAiBotSentMsgId(sentVoice.key.id);
+            if (sentText?.key?.id) {
+              rememberAiBotSentMsgId(sentText.key.id);
             }
-            logger.cmd(
-              'jarvis',
-              `Replied to message in ${chatId} (text + ${voiceNote.provider} voice ${voiceNote.voiceId})`
-            );
+            if (isGroup) {
+              recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', finalText);
+            }
+          }
+
+          if (wantsVoiceOutput) {
+            const voiceNote = await voicePromise;
+            if (voiceNote && voiceNote.buffer.length > 0) {
+              const sentVoice = await pacedSendMessage(
+                sock,
+                chatId,
+                {
+                  audio: voiceNote.buffer,
+                  mimetype: voiceNote.mimetype,
+                  ptt: true,
+                  ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
+                  ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
+                },
+                { quoted: msg }
+              );
+              if (sentVoice?.key?.id) {
+                markBotGeneratedVoiceMsgId(sentVoice.key.id);
+                rememberAiBotSentMsgId(sentVoice.key.id);
+              }
+              if (!wantsTextOutput && isGroup) {
+                recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', '[Female Voice Reply]');
+              }
+              logger.cmd(
+                'jarvis',
+                `Replied to message in ${chatId} (${outputMode}: ${voiceNote.provider} voice ${voiceNote.voiceId})`
+              );
+            } else if (!wantsTextOutput) {
+              logger.warn(
+                'jarvis',
+                `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text fallback blocked.`
+              );
+            } else {
+              logger.cmd('jarvis', `Replied to message in ${chatId} (both mode: text delivered, voice unavailable)`);
+            }
           } else {
-            logger.cmd('jarvis', `Replied to message in ${chatId} (text-only fallback)`);
+            logger.cmd('jarvis', `Replied to message in ${chatId} (strict text_only mode)`);
           }
 
           if (cfg.humanDelayEnabled) {
@@ -895,6 +924,8 @@ export async function handleIncomingMessage(
           if (isTransportDisconnectError(jarvisErr)) {
             onConnectionLost?.(jarvisErr);
           }
+        } finally {
+          jarvisInFlightChats.delete(chatId);
         }
         return;
       }
@@ -917,10 +948,27 @@ export async function handleIncomingMessage(
       }
 
       if (shouldReplyWithAi && body.trim().length > 0 && isGeminiConfigured()) {
+        if (aiAutoReplyInFlightChats.has(chatId)) {
+          return;
+        }
+        const now = Date.now();
+        const lastAiAt = aiAutoReplyChatCooldown.get(chatId) || 0;
+        if (now - lastAiAt < 4000) {
+          return;
+        }
+        aiAutoReplyChatCooldown.set(chatId, now);
+        if (aiAutoReplyChatCooldown.size > 400) {
+          const oldest = aiAutoReplyChatCooldown.keys().next().value;
+          if (oldest) aiAutoReplyChatCooldown.delete(oldest);
+        }
+
+        aiAutoReplyInFlightChats.add(chatId);
         try {
           const startedAt = Date.now();
           if (cfg.humanDelayEnabled) {
-            void sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+            void sock
+              .sendPresenceUpdate(outputMode === 'voice_only' ? 'recording' : 'composing', chatId)
+              .catch(() => {});
           }
 
           const quotedMsg = extractQuotedMessage(msg);
@@ -973,6 +1021,13 @@ export async function handleIncomingMessage(
             isAutoReply: true,
           });
 
+          const aiVoicePromise = wantsVoiceOutput
+            ? synthesizeJarvisFemaleVoice(replyText).catch((voiceErr) => {
+                logger.warn('ai', `AI voice synthesis failed: ${(voiceErr as Error).message}`);
+                return null;
+              })
+            : Promise.resolve(null);
+
           const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
           const elapsed = Date.now() - startedAt;
           if (elapsed < targetDelay) {
@@ -994,21 +1049,54 @@ export async function handleIncomingMessage(
                 : `@${mentionHandle} ${replyText}`
               : replyText;
 
-          const sent = await sendWithTimeout(
-            sock,
-            chatId,
-            {
-              text: finalReply,
-              ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
-            },
-            { quoted: msg }
-          );
-          if (sent?.key?.id) {
-            rememberAiBotSentMsgId(sent.key.id);
+          if (wantsTextOutput) {
+            const sent = await sendWithTimeout(
+              sock,
+              chatId,
+              {
+                text: finalReply,
+                ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+              },
+              { quoted: msg }
+            );
+            if (sent?.key?.id) {
+              rememberAiBotSentMsgId(sent.key.id);
+            }
+            if (isGroup) {
+              recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', finalReply);
+            }
           }
-          if (isGroup) {
-            recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', finalReply);
+
+          if (wantsVoiceOutput) {
+            const voiceNote = await aiVoicePromise;
+            if (voiceNote && voiceNote.buffer.length > 0) {
+              const sentVoice = await pacedSendMessage(
+                sock,
+                chatId,
+                {
+                  audio: voiceNote.buffer,
+                  mimetype: voiceNote.mimetype,
+                  ptt: true,
+                  ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
+                  ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
+                },
+                { quoted: msg }
+              );
+              if (sentVoice?.key?.id) {
+                markBotGeneratedVoiceMsgId(sentVoice.key.id);
+                rememberAiBotSentMsgId(sentVoice.key.id);
+              }
+              if (!wantsTextOutput && isGroup) {
+                recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', '[Voice Reply]');
+              }
+            } else if (!wantsTextOutput) {
+              logger.warn(
+                'ai',
+                `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text fallback blocked.`
+              );
+            }
           }
+
           if (cfg.humanDelayEnabled) {
             void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
           }
@@ -1017,6 +1105,8 @@ export async function handleIncomingMessage(
           if (isTransportDisconnectError(aiErr)) {
             onConnectionLost?.(aiErr);
           }
+        } finally {
+          aiAutoReplyInFlightChats.delete(chatId);
         }
       }
       return;

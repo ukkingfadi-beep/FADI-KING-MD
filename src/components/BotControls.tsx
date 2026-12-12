@@ -7,6 +7,7 @@ import type {
   VirusBlacklistEntry,
 } from '../types/bot';
 import { PromoBroadcastPanel } from './PromoBroadcastPanel';
+import { BotAiSettingsSection } from './BotAiSettingsSection';
 
 interface BotControlsProps {
   config: BotConfigView | null;
@@ -53,6 +54,7 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   autoReact: false,
   aiEnabled: false,
   jarvisEnabled: false,
+  jarvisOutputMode: 'both',
   alwaysOnline: false,
   stickerPack: 'FADI KING MD',
   stickerAuthor: 'VIP BOT',
@@ -125,6 +127,12 @@ function normalizeBotConfigForm(cfg: Partial<BotConfigView>): BotConfigView {
     autoReact: Boolean(cfg.autoReact ?? DEFAULT_BOT_CONFIG_FORM.autoReact),
     aiEnabled: Boolean(cfg.aiEnabled ?? DEFAULT_BOT_CONFIG_FORM.aiEnabled),
     jarvisEnabled: Boolean(cfg.jarvisEnabled ?? DEFAULT_BOT_CONFIG_FORM.jarvisEnabled),
+    jarvisOutputMode:
+      cfg.jarvisOutputMode === 'text_only' ||
+      cfg.jarvisOutputMode === 'voice_only' ||
+      cfg.jarvisOutputMode === 'both'
+        ? cfg.jarvisOutputMode
+        : DEFAULT_BOT_CONFIG_FORM.jarvisOutputMode,
     alwaysOnline: Boolean(cfg.alwaysOnline ?? DEFAULT_BOT_CONFIG_FORM.alwaysOnline),
     stickerPack:
       typeof cfg.stickerPack === 'string' ? cfg.stickerPack : DEFAULT_BOT_CONFIG_FORM.stickerPack,
@@ -449,6 +457,27 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
 
   return (
     <div className="space-y-8">
+      {/* Bot Configuration & AI Settings (API Keys, Voice ID & Strict Output Mode Controls) */}
+      <BotAiSettingsSection
+        adminToken={adminToken}
+        config={config}
+        onRefresh={onRefresh}
+        onConfigSynced={(nextCfg) => {
+          setForm((prev) => {
+            const patched = normalizeBotConfigForm({
+              ...prev,
+              jarvisOutputMode: nextCfg.jarvisOutputMode ?? prev.jarvisOutputMode,
+              jarvisEnabled: nextCfg.jarvisEnabled ?? prev.jarvisEnabled,
+              aiEnabled: nextCfg.aiEnabled ?? prev.aiEnabled,
+            });
+            if (!isDirtyRef.current) {
+              lastSyncedRef.current = JSON.stringify(patched);
+            }
+            return patched;
+          });
+        }}
+      />
+
       {/* Core Bot & Security Settings */}
       <section className="glass-surface rounded-2xl p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-white/[0.07]">

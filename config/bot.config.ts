@@ -15,6 +15,19 @@ dotenv.config();
 
 export type BotMode = 'public' | 'self';
 
+export type JarvisOutputMode = 'text_only' | 'voice_only' | 'both';
+
+export function normalizeJarvisOutputMode(
+  raw: unknown,
+  fallback: JarvisOutputMode = 'both'
+): JarvisOutputMode {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'text_only' || val === 'text') return 'text_only';
+  if (val === 'voice_only' || val === 'voice') return 'voice_only';
+  if (val === 'both') return 'both';
+  return fallback;
+}
+
 export interface BotConfig {
   botName: string;
   ownerNumber: string;
@@ -54,6 +67,7 @@ export interface BotConfig {
   autoReact: boolean;
   aiEnabled: boolean;
   jarvisEnabled: boolean;
+  jarvisOutputMode: JarvisOutputMode;
   alwaysOnline: boolean;
   stickerPack: string;
   stickerAuthor: string;
@@ -172,6 +186,7 @@ const defaultConfig: BotConfig = {
   autoReact: process.env.AUTO_REACT === 'true',
   aiEnabled: process.env.AI_ENABLED === 'true',
   jarvisEnabled: process.env.JARVIS_ENABLED === 'true',
+  jarvisOutputMode: normalizeJarvisOutputMode(process.env.JARVIS_OUTPUT_MODE, 'both'),
   alwaysOnline: process.env.ALWAYS_ONLINE === 'true',
   stickerPack: process.env.STICKER_PACK || 'FADI KING MD',
   stickerAuthor: process.env.STICKER_AUTHOR || 'VIP BOT',
@@ -242,6 +257,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     autoReact: cfg.autoReact,
     aiEnabled: cfg.aiEnabled,
     jarvisEnabled: cfg.jarvisEnabled,
+    jarvisOutputMode: normalizeJarvisOutputMode(cfg.jarvisOutputMode, 'both'),
     alwaysOnline: cfg.alwaysOnline,
     stickerPack: cfg.stickerPack,
     stickerAuthor: cfg.stickerAuthor,
@@ -283,6 +299,10 @@ export function loadConfig(): BotConfig {
           typeof fromDb.jarvisEnabled === 'boolean'
             ? fromDb.jarvisEnabled
             : defaultConfig.jarvisEnabled,
+        jarvisOutputMode: normalizeJarvisOutputMode(
+          fromDb.jarvisOutputMode,
+          defaultConfig.jarvisOutputMode
+        ),
         stickerPack: String(fromDb.stickerPack || '').trim() || defaultConfig.stickerPack,
         stickerAuthor: String(fromDb.stickerAuthor || '').trim() || defaultConfig.stickerAuthor,
         menuImageUrl: String(fromDb.menuImageUrl || '').trim() || defaultConfig.menuImageUrl,
@@ -593,6 +613,10 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.jarvisEnabled === 'boolean'
         ? cleanPartial.jarvisEnabled
         : Boolean(current.jarvisEnabled),
+    jarvisOutputMode:
+      cleanPartial.jarvisOutputMode !== undefined
+        ? normalizeJarvisOutputMode(cleanPartial.jarvisOutputMode, current.jarvisOutputMode)
+        : normalizeJarvisOutputMode(current.jarvisOutputMode, defaultConfig.jarvisOutputMode),
     alwaysOnline:
       typeof cleanPartial.alwaysOnline === 'boolean'
         ? cleanPartial.alwaysOnline
