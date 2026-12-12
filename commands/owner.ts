@@ -5,7 +5,7 @@ import { anticallStore } from '../utils/anticallStore.ts';
 import { crashGuardStore } from '../utils/crashGuard.ts';
 import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
 import {
-  appendFadiKingPromo,
+  appendFadiKingPromoIfRelevant,
   getJarvisStatusSummary,
   sanitizePersonaText,
 } from '../utils/jarvisService.ts';
@@ -749,7 +749,7 @@ export const ownerCommands: BotCommand[] = [
             primaryColor: imageIntent.primaryColor,
             accentColor: imageIntent.accentColor,
           });
-          const caption = appendFadiKingPromo(imageIntent.urduIntro);
+          const caption = sanitizePersonaText(imageIntent.urduIntro);
           if (ctx.sock && !ctx.isSimulated) {
             await ctx.sock.sendMessage(
               ctx.chatId,
@@ -768,7 +768,10 @@ export const ownerCommands: BotCommand[] = [
           imageBuffer,
           imageMimeType,
         });
-        const finalAnswer = appendFadiKingPromo(sanitizePersonaText(rawAnswer));
+        const finalAnswer = appendFadiKingPromoIfRelevant(
+          sanitizePersonaText(rawAnswer),
+          cleanQuery
+        );
         await ctx.reply(finalAnswer);
         return finalAnswer;
       } catch (err) {

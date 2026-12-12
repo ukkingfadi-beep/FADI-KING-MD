@@ -137,7 +137,7 @@ export async function detectAndParseImageIntent(userMessage: string): Promise<Im
           'titleText should be clean Latin/ASCII letters (e.g. name, brand, or short 1-3 word title to display on the graphic; max 22 chars).',
           'subtitleText should be a crisp short tagline in Latin/ASCII letters (max 30 chars).',
           'primaryColor and accentColor must be valid 6-digit hex colors matching the user mood (e.g. #0f766e, #f59e0b, #e11d48, #2563eb).',
-          'urduIntro must be 1 warm, polite sentence in natural Pakistani Urdu confirming that their requested DP, logo, or image has been created by Fadi King Digital Assistant (NEVER mention Jarvis, Gemini, or any AI model name).',
+          'urduIntro must be 1 short, friendly casual Pakistani Urdu line (under 12 words) letting the user know their DP, logo, or image is ready (NEVER mention Jarvis, Gemini, or any AI model name, and do NOT include ads or links).',
         ].join(' '),
       },
     });
@@ -149,10 +149,10 @@ export async function detectAndParseImageIntent(userMessage: string): Promise<Im
         : heuristicKind;
     const defaultUrduIntro =
       kind === 'dp'
-        ? 'جی بالکل! آپ کی خوبصورت پروفائل ڈی پی تیار کر دی گئی ہے۔'
+        ? 'لیجیے، آپ کی ڈی پی تیار ہے!'
         : kind === 'logo'
-          ? 'جی بالکل! آپ کا شاندار کسٹم لوگو تیار کر دیا گیا ہے۔'
-          : 'جی بالکل! آپ کی فرمائش کے مطابق تصویر تیار کر دی گئی ہے۔';
+          ? 'لیجیے، آپ کا لوگو تیار ہے!'
+          : 'لیجیے، آپ کی تصویر تیار ہے!';
 
     return {
       shouldGenerate: Boolean(parsed.shouldGenerate),

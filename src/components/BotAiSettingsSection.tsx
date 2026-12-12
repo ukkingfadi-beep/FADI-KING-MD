@@ -44,21 +44,21 @@ const OUTPUT_MODE_OPTIONS: Array<{
     mode: 'text_only',
     title: 'Enable Text Output Only',
     subtitle:
-      'Replies in natural Pakistani Urdu text with Fadi King promotional closing. Voice synthesis is skipped.',
+      'Replies with short, friendly casual Pakistani Urdu text. Voice synthesis is skipped.',
     badge: 'TEXT ONLY',
   },
   {
     mode: 'voice_only',
     title: 'Enable Voice Output Only',
     subtitle:
-      'Sends female Pakistani Urdu WhatsApp voice notes (PTT) only. Strictly blocks text replies and text fallbacks.',
+      'Sends short, natural female Pakistani Urdu WhatsApp voice notes (PTT) only. Text replies are blocked.',
     badge: 'VOICE ONLY',
   },
   {
     mode: 'both',
     title: 'Enable Both Text & Voice',
     subtitle:
-      'Sends polite Pakistani Urdu text replies together with a female WhatsApp voice note and Fadi King closing promo.',
+      'Sends short, friendly Pakistani Urdu text replies together with a concise female WhatsApp voice note.',
     badge: 'TEXT + VOICE',
   },
 ];
@@ -406,13 +406,12 @@ export function BotAiSettingsSection({
           <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <div className="text-xs font-semibold text-white">
-              Official Fadi King Persona · Pakistani Urdu · DP/Logo/Image Creator · Auto-Promo Active
+              Official Fadi King Persona · Ultra-Short Casual Pakistani Urdu · DP/Logo/Image Creator
             </div>
             <p className="text-[11px] text-[#B8B2D8] leading-relaxed max-w-3xl">
-              Strictly identifies as the official digital assistant created and developed by Fadi
-              King, speaks in polite Pakistani Urdu (text &amp; female voice), generates requested
-              DPs, logos, and images, and automatically appends Fadi King&apos;s official store,
-              safe MD bot, and WhatsApp developer contact at the end of every resolved interaction.
+              Keeps text replies and voice notes brief, direct, and friendly in natural Pakistani
+              Urdu without repetitive ads. Generates requested DPs, logos, and images, and only
+              shares Fadi King&apos;s store, bot, or WhatsApp contact when relevant or requested.
             </p>
           </div>
         </div>

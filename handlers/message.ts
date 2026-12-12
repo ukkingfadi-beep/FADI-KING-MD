@@ -4,7 +4,7 @@ import { findCommand } from '../commands/index.ts';
 import type { CommandContext } from '../commands/types.ts';
 import { isGeminiConfigured } from '../utils/geminiService.ts';
 import {
-  appendFadiKingPromo,
+  appendFadiKingPromoIfRelevant,
   generateJarvisReply,
   sanitizePersonaText,
   stripBotMentionFromText,
@@ -854,14 +854,14 @@ export async function handleIncomingMessage(
           });
 
           const introText = sanitizePersonaText(imageIntent.urduIntro);
-          const promoCaption = appendFadiKingPromo(introText);
+          const promoCaption = introText;
           const finalCaption =
             isGroup && mentionHandle && !new RegExp(`@${escapedHandle}\\b`).test(promoCaption)
               ? `@${mentionHandle} ${promoCaption}`
               : promoCaption;
 
           const voicePromise = wantsVoiceOutput
-            ? synthesizeJarvisFemaleVoice(introText, { includePromo: true }).catch((voiceErr) => {
+            ? synthesizeJarvisFemaleVoice(introText, { includePromo: false }).catch((voiceErr) => {
                 logger.warn('assistant', `Image voice intro synthesis failed: ${(voiceErr as Error).message}`);
                 return null;
               })
@@ -957,7 +957,7 @@ export async function handleIncomingMessage(
           isGroup,
         });
 
-        const promoReplyText = appendFadiKingPromo(coreReply);
+        const promoReplyText = appendFadiKingPromoIfRelevant(coreReply, promptClean);
         const finalText =
           isGroup && mentionHandle
             ? new RegExp(`@${escapedHandle}\\b`).test(promoReplyText)
@@ -966,7 +966,7 @@ export async function handleIncomingMessage(
             : promoReplyText;
 
         const voicePromise = wantsVoiceOutput
-          ? synthesizeJarvisFemaleVoice(coreReply, { includePromo: true }).catch((voiceErr) => {
+          ? synthesizeJarvisFemaleVoice(coreReply, { includePromo: false }).catch((voiceErr) => {
               logger.warn('assistant', `Female voice synthesis failed: ${(voiceErr as Error).message}`);
               return null;
             })

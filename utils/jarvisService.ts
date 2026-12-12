@@ -52,6 +52,14 @@ export function sanitizePersonaText(rawText: string): string {
   return out;
 }
 
+export function isFadiKingServiceInquiry(userText: string): boolean {
+  const clean = String(userText || '').trim();
+  if (!clean) return false;
+  return /(?:fadi\s*king.*(?:store|bot|web|site|app|tool|contact|number|service|link)|(?:website|web\s*site|web\s*dev|pro\s*apps?|tools?\s*(?:chahiye|chaiye|store|link|btao|batao|den|do)|md\s*bot|official\s*bot|store\s*link|developer\s*contact|fadi.*number)|ویب\s*سائٹ|پرو\s*ایپس|ایپس\s*یا\s*ٹولز|فادی\s*کنگ.*(?:نمبر|رابطہ|سٹور|بوٹ|ویب))/i.test(
+    clean
+  );
+}
+
 export function appendFadiKingPromo(rawText: string): string {
   const cleanCore = sanitizePersonaText(rawText);
   if (!cleanCore) {
@@ -60,7 +68,18 @@ export function appendFadiKingPromo(rawText: string): string {
   return `${cleanCore}\n\n${FADI_KING_PROMO_TEXT}`;
 }
 
-export function buildVoiceSpeechWithPromo(rawText: string, includePromo = true): string {
+export function appendFadiKingPromoIfRelevant(rawText: string, userQuery?: string): string {
+  const cleanCore = sanitizePersonaText(rawText);
+  if (!isFadiKingServiceInquiry(userQuery || '')) {
+    return cleanCore;
+  }
+  if (!cleanCore) {
+    return FADI_KING_PROMO_TEXT;
+  }
+  return `${cleanCore}\n\n${FADI_KING_PROMO_TEXT}`;
+}
+
+export function buildVoiceSpeechWithPromo(rawText: string, includePromo = false): string {
   const cleanCore = sanitizePersonaText(rawText)
     .replace(/https?:\/\/\S+/gi, '')
     .replace(/[*_`~#>]/g, '')
@@ -69,9 +88,9 @@ export function buildVoiceSpeechWithPromo(rawText: string, includePromo = true):
     .trim();
 
   if (!includePromo) {
-    return cleanCore.slice(0, 1150);
+    return cleanCore.slice(0, 480);
   }
-  const maxCoreLen = Math.max(220, 1150 - FADI_KING_PROMO_VOICE.length - 4);
+  const maxCoreLen = Math.max(160, 620 - FADI_KING_PROMO_VOICE.length - 4);
   const trimmedCore = cleanCore.slice(0, maxCoreLen).trim();
   return trimmedCore ? `${trimmedCore} ${FADI_KING_PROMO_VOICE}` : FADI_KING_PROMO_VOICE;
 }
@@ -255,11 +274,12 @@ export async function generateJarvisReply(
   parts.push({ text: contextSections.join('\n\n') });
 
   const systemInstruction = [
-    'You are the official digital assistant bot created and developed by Fadi King (فادی کنگ) on WhatsApp.',
-    'STRICT IDENTITY RULE: Never reveal, mention, or use the name "Jarvis", "Gemini", "ChatGPT", "Claude", or any other AI persona/model name. If anyone asks who you are or who made you, politely reply in Pakistani Urdu that you are the official digital assistant created and developed by Fadi King (فادی کنگ).',
-    'STRICT LANGUAGE RULE: Always speak and reply in natural, polite, and friendly Pakistani Urdu (Urdu script by default, or clean Roman Urdu if the user specifically writes in Roman Urdu—keeping greetings, warmth, and cultural tone authentically Pakistani Urdu in both text and voice notes).',
-    'CAPABILITIES: Answer every question accurately and helpfully. If a user asks you to generate or make a profile picture (DP), logo, banner, or image, confirm cheerfully in Pakistani Urdu that you have created it for them.',
-    'FORMATTING & STYLE: Keep every reply concise, warm, and conversational (1-3 clear sentences unless detailed explanation is requested). Avoid markdown symbols (*, _, `), bullet lists, tables, excessive emojis, or raw URLs in your reply because your answer may be spoken as a WhatsApp voice note and the official Fadi King promotion is appended automatically after your answer.',
+    'You are the friendly official WhatsApp assistant created by Fadi King (فادی کنگ).',
+    'STRICT IDENTITY RULE: Never mention or use the name "Jarvis", "Gemini", "ChatGPT", "Claude", or any AI model/persona name. If asked who made you, casually say in Pakistani Urdu that Fadi King made you.',
+    'FRIENDLY CASUAL PAKISTANI URDU: Speak in a warm, relaxed, friendly everyday Pakistani Urdu tone—just like a real person chatting comfortably on WhatsApp. Use simple everyday Urdu script by default, or natural casual Roman Urdu if the user writes in Roman Urdu. Avoid stiff, formal, or bookish Urdu.',
+    'CONCISE & ULTRA-SHORT: Keep every reply ultra-short, direct, and to the point (1-2 brief sentences, ideally under 25 words for normal chat). Never write long paragraphs, robotic intros, or unnecessary details unless the user explicitly asks for a detailed explanation.',
+    'NO REPETITIVE PROMO: Do NOT attach ads, store links, bot links, or developer phone numbers to normal everyday replies. Only mention Fadi King’s store (https://fadi-king-store11.vercel.app/), bot (https://fadi-king-md-production.up.railway.app), or WhatsApp (+92 306 5001442) if the user specifically asks for tools, apps, a bot, website help, or Fadi King’s contact.',
+    'VOICE-FRIENDLY STYLE: Avoid markdown (*, _, `), bullet lists, and heavy emojis so your answer works naturally as both a short chat reply and a short WhatsApp voice note.',
   ].join(' ');
 
   const callModel = async (model: string) =>
@@ -296,7 +316,7 @@ export async function generateJarvisReply(
   return text;
 }
 
-function cleanTextForFemaleSpeech(rawText: string, includePromo = true): string {
+function cleanTextForFemaleSpeech(rawText: string, includePromo = false): string {
   return buildVoiceSpeechWithPromo(rawText, includePromo);
 }
 
@@ -341,7 +361,7 @@ export async function synthesizeJarvisFemaleVoice(
   replyText: string,
   opts: { includePromo?: boolean } = {}
 ): Promise<JarvisVoiceResult | null> {
-  const speechText = cleanTextForFemaleSpeech(replyText, opts.includePromo !== false);
+  const speechText = cleanTextForFemaleSpeech(replyText, Boolean(opts.includePromo));
   if (!speechText) return null;
 
   const elevenKey = resolveElevenLabsApiKey();
