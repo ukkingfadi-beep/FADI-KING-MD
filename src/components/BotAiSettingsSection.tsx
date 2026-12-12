@@ -86,6 +86,7 @@ export function BotAiSettingsSection({
   const [settings, setSettings] = useState<AdminAiSettingsView | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [testingVoice, setTestingVoice] = useState(false);
   const [togglingMode, setTogglingMode] = useState<JarvisOutputMode | null>(null);
   const [togglingIb, setTogglingIb] = useState(false);
   const [togglingGroupId, setTogglingGroupId] = useState<string | null>(null);
@@ -210,7 +211,7 @@ export function BotAiSettingsSection({
       if (elevenLabsApiKey.trim()) {
         payload.elevenLabsApiKey = elevenLabsApiKey.trim();
       }
-      if (elevenLabsVoiceId.trim() && elevenLabsVoiceId.trim() !== settings?.elevenLabsVoiceId) {
+      if (elevenLabsVoiceId.trim()) {
         payload.elevenLabsVoiceId = elevenLabsVoiceId.trim();
       }
 
@@ -224,6 +225,39 @@ export function BotAiSettingsSection({
       }
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleTestVoiceId() {
+    setTestingVoice(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/ai-settings/test-voice', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          elevenLabsVoiceId: elevenLabsVoiceId.trim() || settings?.elevenLabsVoiceId,
+        }),
+      });
+      const data = await res.json();
+      if (data.aiSettings) {
+        setSettings(data.aiSettings);
+      }
+      if (data.diagnostic?.status === 'ok') {
+        setFeedback({ type: 'ok', text: data.diagnostic.message });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: data.diagnostic?.message || data.error || 'Voice ID check failed.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while verifying ElevenLabs Voice ID.' });
+    } finally {
+      setTestingVoice(false);
     }
   }
 
@@ -726,19 +760,45 @@ export function BotAiSettingsSection({
               >
                 ELEVENLABS_VOICE_ID
               </label>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                ACTIVE
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded-md ${
+                  settings?.voiceDiagnostic?.status === 'ok'
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : settings?.voiceDiagnostic &&
+                        settings.voiceDiagnostic.status !== 'untested'
+                      ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                }`}
+              >
+                {settings?.voiceDiagnostic?.status === 'ok'
+                  ? 'VERIFIED'
+                  : settings?.voiceDiagnostic?.status === 'paid_plan_required'
+                    ? 'PLAN BLOCKED (402)'
+                    : settings?.voiceDiagnostic &&
+                        settings.voiceDiagnostic.status !== 'untested'
+                      ? settings.voiceDiagnostic.status.toUpperCase()
+                      : 'CONFIGURED'}
               </span>
             </div>
 
-            <input
-              id="admin-elevenlabs-voice-id"
-              type="text"
-              value={elevenLabsVoiceId}
-              onChange={(e) => setElevenLabsVoiceId(e.target.value)}
-              placeholder="JGFeNeKX2sDSABCaHyv9"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#06040E] border border-white/[0.1] text-xs font-mono text-white placeholder:text-[#5F5882] focus:outline-none focus:border-[#8B5CF6]"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                id="admin-elevenlabs-voice-id"
+                type="text"
+                value={elevenLabsVoiceId}
+                onChange={(e) => setElevenLabsVoiceId(e.target.value)}
+                placeholder="hO2yZ8lxM3axUxL8OeKX"
+                className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-[#06040E] border border-white/[0.1] text-xs font-mono text-white placeholder:text-[#5F5882] focus:outline-none focus:border-[#8B5CF6]"
+              />
+              <button
+                type="button"
+                disabled={testingVoice || saving}
+                onClick={() => void handleTestVoiceId()}
+                className="px-3 py-2.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[11px] font-semibold text-[#DDD6FE] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {testingVoice ? 'Testing...' : 'Test ID'}
+              </button>
+            </div>
 
             <div className="flex items-center justify-between gap-2 text-[11px] text-[#8B84AD]">
               <span>{formatSourceLabel(settings?.voiceIdSource || 'default')}</span>
@@ -758,6 +818,22 @@ export function BotAiSettingsSection({
             </div>
           </div>
         </div>
+
+        {settings?.voiceDiagnostic &&
+          settings.voiceDiagnostic.status !== 'untested' &&
+          settings.voiceDiagnostic.status !== 'ok' && (
+            <div className="flex items-start gap-2.5 text-xs rounded-xl px-3.5 py-3 border text-amber-200 bg-amber-500/10 border-amber-500/30">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  ElevenLabs Voice Notice ({settings.voiceDiagnostic.requestedVoiceId})
+                </div>
+                <p className="text-[11px] text-amber-100/90 leading-relaxed">
+                  {settings.voiceDiagnostic.message}
+                </p>
+              </div>
+            </div>
+          )}
 
         <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
           <div className="text-[11px] text-[#9E97C2]">

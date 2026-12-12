@@ -19,6 +19,28 @@ export type JarvisOutputMode = 'text_only' | 'voice_only' | 'both';
 
 export type KeyConfigSource = 'database' | 'env' | 'default' | 'none';
 
+export type VoiceDiagnosticStatus =
+  | 'untested'
+  | 'ok'
+  | 'paid_plan_required'
+  | 'voice_not_found'
+  | 'invalid_key'
+  | 'quota_or_rate_limit'
+  | 'missing_key'
+  | 'error';
+
+export interface VoiceDiagnosticView {
+  status: VoiceDiagnosticStatus;
+  requestedVoiceId: string;
+  actualVoiceId: string;
+  actualProvider: 'elevenlabs' | 'gemini' | 'google_tts' | null;
+  fallbackTriggered: boolean;
+  httpStatus: number | null;
+  message: string;
+  voiceName?: string;
+  checkedAt: string | null;
+}
+
 export interface AdminAiSettingsView {
   geminiConfigured: boolean;
   geminiPreview: string | null;
@@ -28,6 +50,7 @@ export interface AdminAiSettingsView {
   elevenLabsSource: KeyConfigSource;
   elevenLabsVoiceId: string;
   voiceIdSource: KeyConfigSource;
+  voiceDiagnostic?: VoiceDiagnosticView;
   jarvisOutputMode: JarvisOutputMode;
   ibAssistantEnabled: boolean;
   jarvisEnabled: boolean;

@@ -98,6 +98,291 @@ export const FEMALE_VOICE_PRESETS: FemaleVoicePreset[] = [
 ];
 
 const DEFAULT_PREMADE_ELEVENLABS_VOICE_ID = 'EXAVITQu4vr4xnSDxMaL';
+export const DEFAULT_ELEVENLABS_VOICE_ID = 'hO2yZ8lxM3axUxL8OeKX';
+
+export function isValidElevenLabsVoiceId(raw?: string | null): raw is string {
+  const clean = String(raw || '').trim();
+  return Boolean(
+    clean &&
+      clean !== 'YOUR_VOICE_ID' &&
+      !clean.startsWith('MY_') &&
+      /^[A-Za-z0-9_-]{10,60}$/.test(clean)
+  );
+}
+
+export function resolveActiveElevenLabsVoiceId(): string {
+  const dbVoiceId = vipStore.getRuntimeApiKeys().elevenLabsVoiceId;
+  const candidates = [
+    dbVoiceId,
+    process.env.ELEVENLABS_VOICE_ID,
+    process.env.ELEVENLABS_FEMALE_VOICE_ID,
+  ];
+  for (const raw of candidates) {
+    if (isValidElevenLabsVoiceId(raw)) {
+      return raw.trim();
+    }
+  }
+  return DEFAULT_ELEVENLABS_VOICE_ID;
+}
+
+export type VoiceDiagnosticStatus =
+  | 'untested'
+  | 'ok'
+  | 'paid_plan_required'
+  | 'voice_not_found'
+  | 'invalid_key'
+  | 'quota_or_rate_limit'
+  | 'missing_key'
+  | 'error';
+
+export interface VoiceDiagnosticState {
+  status: VoiceDiagnosticStatus;
+  requestedVoiceId: string;
+  actualVoiceId: string;
+  actualProvider: 'elevenlabs' | 'gemini' | 'google_tts' | null;
+  fallbackTriggered: boolean;
+  httpStatus: number | null;
+  message: string;
+  voiceName?: string;
+  checkedAt: string | null;
+}
+
+let lastVoiceDiagnostic: VoiceDiagnosticState = {
+  status: 'untested',
+  requestedVoiceId: DEFAULT_ELEVENLABS_VOICE_ID,
+  actualVoiceId: DEFAULT_ELEVENLABS_VOICE_ID,
+  actualProvider: null,
+  fallbackTriggered: false,
+  httpStatus: null,
+  message: 'Configured Voice ID has not been tested yet.',
+  checkedAt: null,
+};
+
+export function getLastVoiceDiagnostic(): VoiceDiagnosticState {
+  return {
+    ...lastVoiceDiagnostic,
+    requestedVoiceId:
+      lastVoiceDiagnostic.status === 'untested'
+        ? resolveActiveElevenLabsVoiceId()
+        : lastVoiceDiagnostic.requestedVoiceId,
+  };
+}
+
+export function recordVoiceDiagnostic(next: Omit<VoiceDiagnosticState, 'checkedAt'>): VoiceDiagnosticState {
+  lastVoiceDiagnostic = {
+    ...next,
+    checkedAt: new Date().toISOString(),
+  };
+  return { ...lastVoiceDiagnostic };
+}
+
+interface ElevenLabsVoiceProfileCacheEntry {
+  voiceName?: string;
+  stability?: number;
+  similarity_boost?: number;
+  style?: number;
+  use_speaker_boost?: boolean;
+  fetchedAt: number;
+}
+
+const voiceProfileCache = new Map<string, ElevenLabsVoiceProfileCacheEntry>();
+
+export async function fetchElevenLabsNativeVoiceSettings(
+  voiceId: string,
+  apiKey: string
+): Promise<ElevenLabsVoiceProfileCacheEntry | null> {
+  const cached = voiceProfileCache.get(voiceId);
+  if (cached && Date.now() - cached.fetchedAt < 10 * 60 * 1000) {
+    return cached;
+  }
+  try {
+    const res = await fetch(`https://api.elevenlabs.io/v1/voices/${encodeURIComponent(voiceId)}`, {
+      headers: { 'xi-api-key': apiKey },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      const entry: ElevenLabsVoiceProfileCacheEntry = { fetchedAt: Date.now() };
+      voiceProfileCache.set(voiceId, entry);
+      return null;
+    }
+    const data = (await res.json()) as {
+      name?: string;
+      settings?: {
+        stability?: number;
+        similarity_boost?: number;
+        style?: number;
+        use_speaker_boost?: boolean;
+      };
+    };
+    const entry: ElevenLabsVoiceProfileCacheEntry = {
+      voiceName: typeof data.name === 'string' ? data.name : undefined,
+      stability: typeof data.settings?.stability === 'number' ? data.settings.stability : undefined,
+      similarity_boost:
+        typeof data.settings?.similarity_boost === 'number' ? data.settings.similarity_boost : undefined,
+      style: typeof data.settings?.style === 'number' ? data.settings.style : undefined,
+      use_speaker_boost:
+        typeof data.settings?.use_speaker_boost === 'boolean'
+          ? data.settings.use_speaker_boost
+          : undefined,
+      fetchedAt: Date.now(),
+    };
+    voiceProfileCache.set(voiceId, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+export function buildSpeakerLockedVoiceSettings(native?: ElevenLabsVoiceProfileCacheEntry | null) {
+  return {
+    stability:
+      typeof native?.stability === 'number'
+        ? Math.max(0.35, Math.min(0.75, native.stability))
+        : 0.5,
+    similarity_boost:
+      typeof native?.similarity_boost === 'number'
+        ? Math.max(0.92, Math.min(1, native.similarity_boost))
+        : 0.95,
+    style: 0,
+    use_speaker_boost: native?.use_speaker_boost ?? true,
+  };
+}
+
+export function classifyElevenLabsHttpError(
+  httpStatus: number,
+  rawBody: string,
+  voiceId: string
+): {
+  status: VoiceDiagnosticStatus;
+  message: string;
+} {
+  let detailMsg = '';
+  let detailCode = '';
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      detail?: { message?: string; code?: string; status?: string } | string;
+    };
+    if (typeof parsed?.detail === 'string') {
+      detailMsg = parsed.detail;
+    } else if (parsed?.detail) {
+      detailMsg = parsed.detail.message || '';
+      detailCode = parsed.detail.code || parsed.detail.status || '';
+    }
+  } catch {
+    detailMsg = rawBody.slice(0, 220);
+  }
+
+  if (httpStatus === 402 || detailCode === 'paid_plan_required') {
+    return {
+      status: 'paid_plan_required',
+      message: `ElevenLabs blocked Voice ID ${voiceId} (HTTP 402): ${
+        detailMsg || 'Free ElevenLabs API keys cannot use shared Voice Library voices via the API.'
+      } Upgrade your ElevenLabs plan or clone this voice into "My Voices" to hear this exact Voice ID.`,
+    };
+  }
+  if (httpStatus === 404 || detailCode === 'voice_not_found') {
+    return {
+      status: 'voice_not_found',
+      message: `ElevenLabs Voice ID ${voiceId} was not found on your account (HTTP 404). Make sure the exact case-sensitive ID exists and is added to "My Voices".`,
+    };
+  }
+  if (httpStatus === 401) {
+    return {
+      status: 'invalid_key',
+      message: `ElevenLabs API key was rejected or lacks TTS permission (HTTP 401): ${detailMsg || 'Unauthorized'}.`,
+    };
+  }
+  if (httpStatus === 429) {
+    return {
+      status: 'quota_or_rate_limit',
+      message: `ElevenLabs rate limit or character quota exceeded (HTTP 429): ${detailMsg || 'Rate limit hit'}.`,
+    };
+  }
+  return {
+    status: 'error',
+    message: `ElevenLabs returned HTTP ${httpStatus} for ${voiceId}: ${detailMsg || 'Unknown API error'}.`,
+  };
+}
+
+export async function verifyElevenLabsVoiceId(
+  voiceIdOverride?: string,
+  apiKeyOverride?: string
+): Promise<VoiceDiagnosticState> {
+  const voiceId = (voiceIdOverride || resolveActiveElevenLabsVoiceId()).trim();
+  const apiKey = (apiKeyOverride || resolveElevenLabsApiKey()).trim();
+
+  if (!apiKey) {
+    return recordVoiceDiagnostic({
+      status: 'missing_key',
+      requestedVoiceId: voiceId,
+      actualVoiceId: voiceId,
+      actualProvider: null,
+      fallbackTriggered: false,
+      httpStatus: null,
+      message: 'ELEVENLABS_API_KEY is not configured yet.',
+    });
+  }
+
+  const profile = await fetchElevenLabsNativeVoiceSettings(voiceId, apiKey);
+  const voiceSettings = buildSpeakerLockedVoiceSettings(profile);
+
+  try {
+    const res = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text: 'Salam.',
+          model_id: 'eleven_multilingual_v2',
+          voice_settings: voiceSettings,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      }
+    );
+
+    if (res.ok) {
+      await res.arrayBuffer().catch(() => undefined);
+      return recordVoiceDiagnostic({
+        status: 'ok',
+        requestedVoiceId: voiceId,
+        actualVoiceId: voiceId,
+        actualProvider: 'elevenlabs',
+        fallbackTriggered: false,
+        httpStatus: 200,
+        voiceName: profile?.voiceName,
+        message: `Voice ID ${voiceId}${profile?.voiceName ? ` (${profile.voiceName})` : ''} is verified and speaking directly via ElevenLabs.`,
+      });
+    }
+
+    const errText = await res.text().catch(() => '');
+    const classified = classifyElevenLabsHttpError(res.status, errText, voiceId);
+    return recordVoiceDiagnostic({
+      status: classified.status,
+      requestedVoiceId: voiceId,
+      actualVoiceId: voiceId,
+      actualProvider: null,
+      fallbackTriggered: true,
+      httpStatus: res.status,
+      voiceName: profile?.voiceName,
+      message: classified.message,
+    });
+  } catch (err) {
+    return recordVoiceDiagnostic({
+      status: 'error',
+      requestedVoiceId: voiceId,
+      actualVoiceId: voiceId,
+      actualProvider: null,
+      fallbackTriggered: false,
+      httpStatus: null,
+      message: `Could not reach ElevenLabs API: ${(err as Error).message}`,
+    });
+  }
+}
 
 function resolveFfmpegBin(): string {
   if (typeof ffmpegStatic === 'string' && ffmpegStatic && fs.existsSync(ffmpegStatic)) {
@@ -168,8 +453,8 @@ export function resolveFemalePreset(rawName?: string): {
     return { preset: matched };
   }
 
-  // Allow custom ElevenLabs Voice ID (alphanumeric 16-40 chars)
-  if (/^[A-Za-z0-9_-]{16,40}$/.test(clean)) {
+  // Allow custom ElevenLabs Voice ID (alphanumeric 10-60 chars, case-sensitive)
+  if (isValidElevenLabsVoiceId(clean) && lower !== 'default') {
     return {
       preset: FEMALE_VOICE_PRESETS[0],
       customElevenLabsId: clean,
@@ -335,18 +620,13 @@ async function requestElevenLabsSts(
   voiceId: string,
   apiKey: string
 ): Promise<Response> {
+  const nativeProfile = await fetchElevenLabsNativeVoiceSettings(voiceId, apiKey);
+  const voiceSettings = buildSpeakerLockedVoiceSettings(nativeProfile);
+
   const form = new FormData();
   form.append('audio', new Blob([new Uint8Array(mp3Buffer)], { type: 'audio/mpeg' }), 'voice_note.mp3');
   form.append('model_id', 'eleven_multilingual_sts_v2');
-  form.append(
-    'voice_settings',
-    JSON.stringify({
-      stability: 0.45,
-      similarity_boost: 0.85,
-      style: 0.35,
-      use_speaker_boost: true,
-    })
-  );
+  form.append('voice_settings', JSON.stringify(voiceSettings));
   form.append('remove_background_noise', 'true');
 
   const endpoint = `https://api.elevenlabs.io/v1/speech-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`;
@@ -364,27 +644,78 @@ async function requestElevenLabsSts(
 async function convertViaElevenLabsSts(
   mp3Buffer: Buffer,
   voiceId: string
-): Promise<{ audioBuffer: Buffer; ext: 'mp3' }> {
+): Promise<{
+  audioBuffer: Buffer;
+  ext: 'mp3';
+  usedVoiceId: string;
+  fallbackReason?: string;
+}> {
   const apiKey = resolveElevenLabsApiKey();
   if (!apiKey) {
     throw new Error('ELEVENLABS_API_KEY is not configured.');
   }
 
+  let usedVoiceId = voiceId;
+  let fallbackReason: string | undefined;
   let res = await requestElevenLabsSts(mp3Buffer, voiceId, apiKey);
-  if (
-    (res.status === 402 || res.status === 404) &&
-    voiceId !== DEFAULT_PREMADE_ELEVENLABS_VOICE_ID
-  ) {
-    logger.warn(
-      'voicechg',
-      `ElevenLabs voice ${voiceId} returned HTTP ${res.status}; retrying with premade female voice ${DEFAULT_PREMADE_ELEVENLABS_VOICE_ID}`
-    );
-    res = await requestElevenLabsSts(mp3Buffer, DEFAULT_PREMADE_ELEVENLABS_VOICE_ID, apiKey);
-  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`ElevenLabs STS error (HTTP ${res.status}): ${errText.slice(0, 220) || res.statusText}`);
+    const classified = classifyElevenLabsHttpError(res.status, errText, voiceId);
+    if (
+      (res.status === 402 || res.status === 404) &&
+      voiceId !== DEFAULT_PREMADE_ELEVENLABS_VOICE_ID
+    ) {
+      logger.warn('voicechg', classified.message);
+      fallbackReason = classified.message;
+      usedVoiceId = DEFAULT_PREMADE_ELEVENLABS_VOICE_ID;
+      const fallbackRes = await requestElevenLabsSts(
+        mp3Buffer,
+        DEFAULT_PREMADE_ELEVENLABS_VOICE_ID,
+        apiKey
+      );
+      if (!fallbackRes.ok) {
+        const fbErr = await fallbackRes.text().catch(() => '');
+        recordVoiceDiagnostic({
+          status: classified.status,
+          requestedVoiceId: voiceId,
+          actualVoiceId: usedVoiceId,
+          actualProvider: null,
+          fallbackTriggered: true,
+          httpStatus: res.status,
+          message: classified.message,
+        });
+        throw new Error(
+          `ElevenLabs STS error (HTTP ${fallbackRes.status}): ${fbErr.slice(0, 220) || fallbackRes.statusText}`
+        );
+      }
+      const arr = await fallbackRes.arrayBuffer();
+      const out = Buffer.from(arr);
+      if (out.length === 0) {
+        throw new Error('ElevenLabs STS returned an empty audio stream.');
+      }
+      recordVoiceDiagnostic({
+        status: classified.status,
+        requestedVoiceId: voiceId,
+        actualVoiceId: usedVoiceId,
+        actualProvider: 'elevenlabs',
+        fallbackTriggered: true,
+        httpStatus: res.status,
+        message: classified.message,
+      });
+      return { audioBuffer: out, ext: 'mp3', usedVoiceId, fallbackReason };
+    }
+
+    recordVoiceDiagnostic({
+      status: classified.status,
+      requestedVoiceId: voiceId,
+      actualVoiceId: voiceId,
+      actualProvider: null,
+      fallbackTriggered: false,
+      httpStatus: res.status,
+      message: classified.message,
+    });
+    throw new Error(classified.message);
   }
 
   const arr = await res.arrayBuffer();
@@ -392,7 +723,16 @@ async function convertViaElevenLabsSts(
   if (out.length === 0) {
     throw new Error('ElevenLabs STS returned an empty audio stream.');
   }
-  return { audioBuffer: out, ext: 'mp3' };
+  recordVoiceDiagnostic({
+    status: 'ok',
+    requestedVoiceId: voiceId,
+    actualVoiceId: usedVoiceId,
+    actualProvider: 'elevenlabs',
+    fallbackTriggered: false,
+    httpStatus: 200,
+    message: `Voice ID ${usedVoiceId} converted audio via ElevenLabs STS.`,
+  });
+  return { audioBuffer: out, ext: 'mp3', usedVoiceId };
 }
 
 function getGeminiVoiceClient(): GoogleGenAI {
@@ -493,6 +833,8 @@ export interface ConvertedFemaleVoiceResult {
   provider: 'elevenlabs' | 'gemini';
   presetId: string;
   presetLabel: string;
+  voiceIdUsed?: string;
+  fallbackReason?: string;
   transcript?: string;
 }
 
@@ -518,22 +860,21 @@ export async function convertVoiceNoteToFemaleVoice(params: {
   }
 
   const { preset, customElevenLabsId } = resolveFemalePreset(params.presetName);
-  const dbVoiceOverride = (vipStore.getRuntimeApiKeys().elevenLabsVoiceId || '').trim();
-  const envVoiceOverride = (
-    process.env.ELEVENLABS_FEMALE_VOICE_ID ||
-    process.env.ELEVENLABS_VOICE_ID ||
-    ''
-  ).trim();
-  const voiceOverride = dbVoiceOverride || envVoiceOverride;
+  const activeVoiceOverride = resolveActiveElevenLabsVoiceId();
+  const isDefaultSelection =
+    !params.explicitPresetRequested ||
+    !params.presetName ||
+    params.presetName.trim().toLowerCase() === 'default';
   const targetElevenLabsVoiceId =
-    customElevenLabsId ||
-    (!params.explicitPresetRequested && voiceOverride ? voiceOverride : preset.elevenLabsId);
+    customElevenLabsId || (isDefaultSelection ? activeVoiceOverride : preset.elevenLabsId);
 
   const normalized = await normalizeInputAudioToMp3(params.audioBuffer, params.inputMimeType);
 
   let rawOutputBuffer: Buffer | null = null;
   let rawOutputExt: 'mp3' | 'wav' = 'mp3';
   let provider: 'elevenlabs' | 'gemini' = 'elevenlabs';
+  let usedVoiceId: string = targetElevenLabsVoiceId;
+  let fallbackReason: string | undefined;
   let transcript: string | undefined;
   let primaryError: Error | null = null;
 
@@ -543,6 +884,8 @@ export async function convertVoiceNoteToFemaleVoice(params: {
       rawOutputBuffer = sts.audioBuffer;
       rawOutputExt = sts.ext;
       provider = 'elevenlabs';
+      usedVoiceId = sts.usedVoiceId;
+      fallbackReason = sts.fallbackReason;
     } catch (err) {
       primaryError = err as Error;
       logger.warn('voicechg', `ElevenLabs STS failed, checking fallback: ${primaryError.message}`);
@@ -558,6 +901,8 @@ export async function convertVoiceNoteToFemaleVoice(params: {
     rawOutputBuffer = geminiOut.audioBuffer;
     rawOutputExt = geminiOut.ext;
     provider = 'gemini';
+    usedVoiceId = preset.geminiVoice;
+    fallbackReason = primaryError?.message;
     transcript = geminiOut.transcript;
   }
 
@@ -572,6 +917,12 @@ export async function convertVoiceNoteToFemaleVoice(params: {
 
   const pttVoice = await convertAudioPartsToWhatsAppVoice([rawOutputBuffer], rawOutputExt);
 
+  const label = fallbackReason
+    ? `Fallback (${usedVoiceId})`
+    : customElevenLabsId || isDefaultSelection
+      ? `Voice ID (${usedVoiceId})`
+      : preset.label;
+
   return {
     buffer: pttVoice.buffer,
     mimetype: 'audio/ogg; codecs=opus',
@@ -579,8 +930,10 @@ export async function convertVoiceNoteToFemaleVoice(params: {
     seconds: pttVoice.seconds,
     waveform: pttVoice.waveform,
     provider,
-    presetId: customElevenLabsId || preset.id,
-    presetLabel: customElevenLabsId ? `Custom (${customElevenLabsId.slice(0, 8)}…)` : preset.label,
+    presetId: usedVoiceId,
+    presetLabel: label,
+    voiceIdUsed: usedVoiceId,
+    ...(fallbackReason ? { fallbackReason } : {}),
     ...(transcript ? { transcript } : {}),
   };
 }

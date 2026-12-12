@@ -80,11 +80,13 @@ import {
   armOneShotVoiceChg,
   convertVoiceNoteToFemaleVoice,
   FEMALE_VOICE_PRESETS,
+  getLastVoiceDiagnostic,
   getVoiceConversionProviderSummary,
   isElevenLabsConfigured,
   markBotGeneratedVoiceMsgId,
   markVoiceChgSourceReplyHandled,
   maskApiKeyPreview,
+  resolveActiveElevenLabsVoiceId,
   resolveElevenLabsApiKey,
   resolveFemalePreset,
 } from '../utils/voiceChanger.ts';
@@ -2504,16 +2506,28 @@ export const mediaCommands: BotCommand[] = [
       };
 
       const buildStatusMessage = (): string => {
-        const activePreset = resolveFemalePreset(chatStatus.effectivePreset).preset;
+        const activeVoiceId = resolveActiveElevenLabsVoiceId();
+        const isDefaultVoice =
+          !chatStatus.effectivePreset || chatStatus.effectivePreset.toLowerCase() === 'default';
+        const resolved = resolveFemalePreset(chatStatus.effectivePreset);
+        const activeModelLabel = isDefaultVoice
+          ? `Configured Voice ID (\`${activeVoiceId}\`)`
+          : resolved.customElevenLabsId
+            ? `Custom Voice ID (\`${resolved.customElevenLabsId}\`)`
+            : `${resolved.preset.label} (\`${resolved.preset.id}\`)`;
+        const diag = getLastVoiceDiagnostic();
         const enabledChatCount = Object.values(vcCfg.enabledChats).filter((c) => c.enabled).length;
         return [
           `🎙️ *${cfg.botName || 'FADI KING MD'} — Female Voice Converter*`,
           `• This Chat Auto-Intercept: *${chatStatus.chatEnabled ? 'ON' : 'OFF'}*`,
           `• Global Outgoing Auto: *${vcCfg.globalAutoFromMe ? 'ON' : 'OFF'}*`,
-          `• Active Female Voice: *${activePreset.label}* (\`${activePreset.id}\`)`,
+          `• Active Female Voice: ${activeModelLabel}`,
           `• Trigger Word: \`${vcCfg.triggerKeyword}\` / \`.voicechg\``,
           `• Designated Chats: *${enabledChatCount}*`,
           `• AI Engine: ${getVoiceConversionProviderSummary()}`,
+          ...(diag.fallbackTriggered && diag.status !== 'ok' && diag.status !== 'untested'
+            ? [`• ⚠️ Voice Warning: ${diag.message}`]
+            : []),
           ``,
           `*Commands:*`,
           `• Reply to any voice note with \`${ctx.prefix}voicechg\` [preset]`,
@@ -2553,10 +2567,15 @@ export const mediaCommands: BotCommand[] = [
           preset: presetId,
           enabledBy: ctx.senderNumber,
         });
-        const activePreset = resolveFemalePreset(presetId || vcCfg.defaultPreset).preset;
+        const activeVoiceId = resolveActiveElevenLabsVoiceId();
+        const voiceDisplay = presetId
+          ? requestedPreset?.customElevenLabsId
+            ? `Custom Voice ID (\`${presetId}\`)`
+            : `*${requestedPreset!.preset.label}* (\`${requestedPreset!.preset.id}\`)`
+          : `Configured Voice ID (\`${activeVoiceId}\`)`;
         const msg = [
           `🎙️ *Auto Female Voice Conversion turned ON* for this chat.`,
-          `• Female Voice Model: *${activePreset.label}* (\`${activePreset.id}\`)`,
+          `• Female Voice Model: ${voiceDisplay}`,
           `• AI Engine: ${getVoiceConversionProviderSummary()}`,
           `_Send any outgoing voice note here — the bot will automatically convert it into a realistic female voice note and reply._`,
         ].join('\n');

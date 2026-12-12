@@ -72,6 +72,7 @@ import {
   DEFAULT_JARVIS_FEMALE_VOICE_ID,
   getJarvisStatusSummary,
 } from './utils/jarvisService.ts';
+import { verifyElevenLabsVoiceId } from './utils/voiceChanger.ts';
 
 // Global process crash protection so a single async error never kills the bot
 process.on('uncaughtException', (err) => {
@@ -515,6 +516,7 @@ async function startServer(): Promise<void> {
       elevenLabsSource: summary.elevenLabsSource,
       elevenLabsVoiceId: summary.voiceId || DEFAULT_JARVIS_FEMALE_VOICE_ID,
       voiceIdSource: summary.voiceIdSource,
+      voiceDiagnostic: summary.voiceDiagnostic,
       jarvisOutputMode: cfg.jarvisOutputMode || 'both',
       ibAssistantEnabled: Boolean(cfg.ibAssistantEnabled),
       jarvisEnabled: Boolean(cfg.jarvisEnabled),
@@ -793,6 +795,13 @@ async function startServer(): Promise<void> {
 
     const railwaySync = await syncVariablesToRailway(railwayVars);
 
+    if (
+      keyPatch.elevenLabsVoiceId !== undefined ||
+      keyPatch.elevenLabsApiKey !== undefined
+    ) {
+      await verifyElevenLabsVoiceId().catch(() => undefined);
+    }
+
     const aiSettings = buildAdminAiSettingsPayload();
     logger.info(
       'aiSettings',
@@ -805,6 +814,26 @@ async function startServer(): Promise<void> {
       config: updatedConfig,
       railwaySynced: railwaySync.synced,
       railwayMessage: railwaySync.message,
+    });
+  });
+
+  app.post('/api/admin/ai-settings/test-voice', requireAdmin, async (req, res) => {
+    const requestedVoiceId =
+      typeof req.body?.elevenLabsVoiceId === 'string'
+        ? stripKeyQuotes(req.body.elevenLabsVoiceId)
+        : undefined;
+    if (requestedVoiceId && !/^[A-Za-z0-9_-]{10,60}$/.test(requestedVoiceId)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'ELEVENLABS_VOICE_ID must be 10–60 alphanumeric, hyphen, or underscore characters.',
+      });
+    }
+    const diagnostic = await verifyElevenLabsVoiceId(requestedVoiceId || undefined);
+    const aiSettings = buildAdminAiSettingsPayload();
+    return res.json({
+      ok: diagnostic.status === 'ok',
+      diagnostic,
+      aiSettings,
     });
   });
 

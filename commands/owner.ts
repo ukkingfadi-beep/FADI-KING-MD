@@ -1384,6 +1384,12 @@ export const ownerCommands: BotCommand[] = [
 
       if (arg === 'on' || arg === 'off') {
         const enabled = arg === 'on';
+        const diagWarn =
+          summary.voiceDiagnostic.fallbackTriggered &&
+          summary.voiceDiagnostic.status !== 'ok' &&
+          summary.voiceDiagnostic.status !== 'untested'
+            ? [`• ⚠️ Voice Warning: ${summary.voiceDiagnostic.message}`]
+            : [];
         if (ctx.isGroup) {
           vipStore.updateGroupConfig(ctx.chatId, { aiEnabled: enabled });
           logger.info('assistant', `Fadi King Group Assistant turned ${enabled ? 'ON' : 'OFF'} for ${ctx.chatId}`);
@@ -1395,6 +1401,7 @@ export const ownerCommands: BotCommand[] = [
                 `• Output Mode: *${formatModeLabel(cfg.jarvisOutputMode)}*`,
                 `• Engine: ${summary.geminiReady ? 'Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
                 `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Female Voice Fallback Ready' : '⚠️ Missing Voice API Key'}`,
+                ...diagWarn,
               ].join('\n')
             : `🎙️ *Fadi King Digital Assistant turned OFF*\nAutomatic replies are now paused for this group.`;
           await ctx.reply(msg);
@@ -1415,6 +1422,7 @@ export const ownerCommands: BotCommand[] = [
               `• Output Mode: *${formatModeLabel(updated.jarvisOutputMode)}*`,
               `• Engine: ${summary.geminiReady ? 'Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
               `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Female Voice Fallback Ready' : '⚠️ Missing Voice API Key'}`,
+              ...diagWarn,
             ].join('\n')
           : `🎙️ *Fadi King Digital Assistant turned OFF (IB)*\nPrivate IB auto-replies and voice notes are now paused.`;
         await ctx.reply(msg);
@@ -1431,6 +1439,15 @@ export const ownerCommands: BotCommand[] = [
         `• Gemini Key: ${summary.geminiReady ? `✅ Configured (\`${summary.geminiPreview}\`)` : '❌ Not Set'}`,
         `• ElevenLabs Key: ${summary.elevenLabsReady ? `✅ Configured (\`${summary.elevenLabsPreview}\`)` : '❌ Not Set (Female TTS fallback)'}`,
         `• Female Voice ID: \`${summary.voiceId}\``,
+        ...(summary.voiceDiagnostic.status !== 'untested'
+          ? [
+              `• Voice Status: ${
+                summary.voiceDiagnostic.status === 'ok'
+                  ? `✅ Active (${summary.voiceDiagnostic.actualVoiceId})`
+                  : `⚠️ ${summary.voiceDiagnostic.message}`
+              }`,
+            ]
+          : []),
         '',
         `Usage:`,
         `• \`${ctx.prefix}ai on\` / \`off\` — Activate or deactivate in current ${ctx.isGroup ? 'group' : 'IB'}`,

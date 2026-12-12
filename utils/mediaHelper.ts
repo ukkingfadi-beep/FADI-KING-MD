@@ -1038,8 +1038,8 @@ export async function convertAudioPartsToWhatsAppVoice(
         '-map_metadata', '-1',
         '-vn',
         '-c:a', 'libopus',
-        '-application', 'voip',
-        '-b:a', '32k',
+        '-application', 'audio',
+        '-b:a', '48k',
         '-ar', '48000',
         '-ac', '1',
         '-avoid_negative_ts', 'make_zero',
@@ -1119,7 +1119,28 @@ export async function synthesizeTtsVoiceNote(
 
   const detectedLang = langHint || (/[\u0600-\u06FF]/.test(clean) ? 'ur' : 'ur-PK');
 
-  // Prefer natural Pakistani female voice via Gemini 3.8 Flash TTS when API key is configured
+  // Prefer the configured ElevenLabs Voice ID (e.g. ELEVENLABS_VOICE_ID) whenever available
+  try {
+    const { isElevenLabsConfigured } = await import('./voiceChanger.ts');
+    if (isElevenLabsConfigured()) {
+      const { synthesizeJarvisFemaleVoice } = await import('./jarvisService.ts');
+      const elVoice = await synthesizeJarvisFemaleVoice(clean, { includePromo: false });
+      if (elVoice && elVoice.buffer.length > 0) {
+        return {
+          buffer: elVoice.buffer,
+          mimetype: elVoice.mimetype,
+          ptt: elVoice.ptt,
+          lang: detectedLang,
+          seconds: elVoice.seconds,
+          waveform: elVoice.waveform,
+        };
+      }
+    }
+  } catch {
+    // Fall through cleanly to Gemini TTS
+  }
+
+  // Fallback to natural Pakistani female voice via Gemini 3.8 Flash TTS when ElevenLabs is unavailable
   if (isGeminiConfigured()) {
     const wavBuffer = await synthesizePakistaniFemaleTts(clean);
     const hasFfmpeg = await isFfmpegAvailable();

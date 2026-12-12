@@ -161,7 +161,17 @@ export interface RuntimeApiKeysConfig {
   elevenLabsApiKey?: string;
   geminiApiKey?: string;
   elevenLabsVoiceId?: string;
+  migratedToHo2Voice?: boolean;
   updatedAt?: string;
+}
+
+function normalizeVoicePresetOrId(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  if (/^[A-Za-z0-9_-]{15,60}$/.test(clean)) {
+    return clean;
+  }
+  return clean.toLowerCase();
 }
 
 const INITIAL_ENV_RUNTIME_KEYS = {
@@ -1288,7 +1298,7 @@ export const vipStore = {
           if (!normKey || !v || typeof v !== 'object') continue;
           normalizedChats[normKey] = {
             enabled: Boolean(v.enabled),
-            preset: typeof v.preset === 'string' && v.preset.trim() ? v.preset.trim().toLowerCase() : undefined,
+            preset: typeof v.preset === 'string' && v.preset.trim() ? normalizeVoicePresetOrId(v.preset) : undefined,
             enabledBy: typeof v.enabledBy === 'string' ? v.enabledBy : undefined,
             updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : new Date().toISOString(),
           };
@@ -1299,8 +1309,8 @@ export const vipStore = {
         globalAutoFromMe: Boolean(stored?.globalAutoFromMe),
         defaultPreset:
           typeof stored?.defaultPreset === 'string' && stored.defaultPreset.trim()
-            ? stored.defaultPreset.trim().toLowerCase()
-            : 'aria',
+            ? normalizeVoicePresetOrId(stored.defaultPreset)
+            : 'default',
         triggerKeyword:
           typeof stored?.triggerKeyword === 'string' && stored.triggerKeyword.trim()
             ? stored.triggerKeyword.trim().toLowerCase()
@@ -1325,7 +1335,7 @@ export const vipStore = {
           : current.globalAutoFromMe,
       defaultPreset:
         typeof patch.defaultPreset === 'string' && patch.defaultPreset.trim()
-          ? patch.defaultPreset.trim().toLowerCase()
+          ? normalizeVoicePresetOrId(patch.defaultPreset)
           : current.defaultPreset,
       triggerKeyword:
         typeof patch.triggerKeyword === 'string' && patch.triggerKeyword.trim()
@@ -1364,7 +1374,7 @@ export const vipStore = {
         nextChats[key] = {
           enabled: true,
           preset: patch.preset?.trim()
-            ? patch.preset.trim().toLowerCase()
+            ? normalizeVoicePresetOrId(patch.preset)
             : current.enabledChats[key]?.preset,
           enabledBy: patch.enabledBy || current.enabledChats[key]?.enabledBy,
           updatedAt: new Date().toISOString(),
@@ -1411,6 +1421,12 @@ export const vipStore = {
   getRuntimeApiKeys(): RuntimeApiKeysConfig {
     if (!runtimeApiKeysCache) {
       const stored = dbGetSync<RuntimeApiKeysConfig>('api_keys');
+      const rawVoiceId =
+        typeof stored?.elevenLabsVoiceId === 'string' && stored.elevenLabsVoiceId.trim()
+          ? stored.elevenLabsVoiceId.trim()
+          : undefined;
+      const shouldMigrateLegacyVoice =
+        !stored?.migratedToHo2Voice && rawVoiceId === 'JGFeNeKX2sDSABCaHyv9';
       runtimeApiKeysCache = {
         elevenLabsApiKey:
           typeof stored?.elevenLabsApiKey === 'string' && stored.elevenLabsApiKey.trim()
@@ -1420,12 +1436,13 @@ export const vipStore = {
           typeof stored?.geminiApiKey === 'string' && stored.geminiApiKey.trim()
             ? stored.geminiApiKey.trim()
             : undefined,
-        elevenLabsVoiceId:
-          typeof stored?.elevenLabsVoiceId === 'string' && stored.elevenLabsVoiceId.trim()
-            ? stored.elevenLabsVoiceId.trim()
-            : undefined,
+        elevenLabsVoiceId: shouldMigrateLegacyVoice ? 'hO2yZ8lxM3axUxL8OeKX' : rawVoiceId,
+        migratedToHo2Voice: stored?.migratedToHo2Voice || shouldMigrateLegacyVoice ? true : undefined,
         updatedAt: typeof stored?.updatedAt === 'string' ? stored.updatedAt : undefined,
       };
+      if (shouldMigrateLegacyVoice) {
+        dbSetSync('api_keys', runtimeApiKeysCache);
+      }
       syncRuntimeApiKeysToProcessEnv(runtimeApiKeysCache);
     }
     return { ...runtimeApiKeysCache };
@@ -1439,6 +1456,7 @@ export const vipStore = {
     const current = this.getRuntimeApiKeys();
     const next: RuntimeApiKeysConfig = {
       ...current,
+      migratedToHo2Voice: true,
       updatedAt: new Date().toISOString(),
     };
     if (patch.elevenLabsApiKey !== undefined) {
