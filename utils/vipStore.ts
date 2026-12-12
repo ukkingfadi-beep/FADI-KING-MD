@@ -15,6 +15,8 @@ import {
   dbSeedSync,
   dbSetSync,
   migrateLegacyJsonIfMissing,
+  persistStoreKeyNow,
+  refreshStoreKeysFromRemote,
   registerDbHydrationHook,
   resolveDataDir,
 } from './db.ts';
@@ -1487,6 +1489,30 @@ export const vipStore = {
     runtimeApiKeysCache = next;
     dbSetSync('api_keys', next);
     return { ...next };
+  },
+
+  reloadRuntimeApiKeysFromDb(): RuntimeApiKeysConfig {
+    runtimeApiKeysCache = null;
+    return this.getRuntimeApiKeys();
+  },
+
+  async syncRuntimeApiKeysFromRemote(): Promise<RuntimeApiKeysConfig> {
+    await refreshStoreKeysFromRemote(['api_keys', 'settings', 'groups']);
+    return this.reloadRuntimeApiKeysFromDb();
+  },
+
+  async setRuntimeApiKeysAndPersist(patch: {
+    elevenLabsApiKey?: string | null;
+    geminiApiKey?: string | null;
+    elevenLabsVoiceId?: string | null;
+  }): Promise<{
+    keys: RuntimeApiKeysConfig;
+    persistence: Awaited<ReturnType<typeof persistStoreKeyNow>>;
+  }> {
+    const keys = this.setRuntimeApiKeys(patch);
+    const persistence = await persistStoreKeyNow('api_keys', keys);
+    this.reloadRuntimeApiKeysFromDb();
+    return { keys, persistence };
   },
 
   listPaidUsers(): { configured: string[]; env: string[]; effective: string[] } {

@@ -6,6 +6,7 @@ import {
   dbSeedSync,
   dbSetSync,
   migrateLegacyJsonIfMissing,
+  persistStoreKeyNow,
   registerDbHydrationHook,
   resolveDataDir,
   resolveSessionDir,
@@ -681,6 +682,15 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
   const persistable = toPersistableConfig(next);
   dbSetSync('settings', persistable);
   return next;
+}
+
+export async function saveConfigAndPersist(partial: Partial<BotConfig>): Promise<{
+  config: BotConfig;
+  persistence: Awaited<ReturnType<typeof persistStoreKeyNow>>;
+}> {
+  const config = saveConfig(partial);
+  const persistence = await persistStoreKeyNow('settings', toPersistableConfig(config));
+  return { config, persistence };
 }
 
 export function getEffectivePaidUsers(cfg?: BotConfig): string[] {

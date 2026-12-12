@@ -11,6 +11,7 @@ import {
   normalizePhone,
   parsePaidUserEntries,
   saveConfig,
+  saveConfigAndPersist,
 } from './config/bot.config.ts';
 import { findCommand, getAllCommands } from './commands/index.ts';
 import {
@@ -158,6 +159,7 @@ async function startServer(): Promise<void> {
 
   const dbReadyPromise = initDatabase()
     .then(() => {
+      vipStore.reloadRuntimeApiKeysFromDb();
       initializeSavedSessionOnBoot();
     })
     .catch((err) => {
@@ -524,6 +526,9 @@ async function startServer(): Promise<void> {
       groupActivations,
       dbEngine: dbStatus.engine,
       persistentVolumeMounted: dbStatus.persistentVolumeMounted,
+      mongoConfigured: dbStatus.mongoConfigured,
+      mongoReady: dbStatus.mongoReady,
+      mongoDbName: dbStatus.mongoDbName,
       railwayApiConfigured: Boolean(
         process.env.RAILWAY_API_TOKEN &&
           process.env.RAILWAY_PROJECT_ID &&
@@ -743,8 +748,18 @@ async function startServer(): Promise<void> {
       keyPatch.elevenLabsVoiceId = rawVoiceId;
     }
 
+    let keyPersistence: {
+      persistedToMongo: boolean;
+      persistedToPostgres: boolean;
+      mongoConfigured: boolean;
+      error?: string;
+    } | null = null;
+
     if (Object.keys(keyPatch).length > 0) {
-      vipStore.setRuntimeApiKeys(keyPatch);
+      const savedKeys = await vipStore.setRuntimeApiKeysAndPersist(keyPatch);
+      keyPersistence = savedKeys.persistence;
+    } else {
+      vipStore.reloadRuntimeApiKeysFromDb();
     }
 
     const cfgPatch: Partial<ReturnType<typeof loadConfig>> = {};
@@ -766,8 +781,31 @@ async function startServer(): Promise<void> {
       cfgPatch.ibAssistantEnabled = body.aiEnabled;
     }
 
-    const updatedConfig = Object.keys(cfgPatch).length > 0 ? saveConfig(cfgPatch) : loadConfig();
-    await flushDatabaseWrites(1200);
+    let cfgPersistence: {
+      persistedToMongo: boolean;
+      persistedToPostgres: boolean;
+      mongoConfigured: boolean;
+      error?: string;
+    } | null = null;
+    let updatedConfig: ReturnType<typeof loadConfig>;
+
+    if (Object.keys(cfgPatch).length > 0) {
+      const savedCfg = await saveConfigAndPersist(cfgPatch);
+      updatedConfig = savedCfg.config;
+      cfgPersistence = savedCfg.persistence;
+    } else {
+      updatedConfig = loadConfig();
+    }
+    await flushDatabaseWrites(1500);
+
+    const dbStatusAfter = getDatabaseStatus();
+    const mongoPersisted = Boolean(
+      (keyPersistence ? keyPersistence.persistedToMongo : true) &&
+        (cfgPersistence ? cfgPersistence.persistedToMongo : true) &&
+        (keyPersistence || cfgPersistence) &&
+        dbStatusAfter.mongoReady
+    );
+    const persistenceError = keyPersistence?.error || cfgPersistence?.error;
 
     const railwayVars: Record<string, string> = {};
     if (keyPatch.geminiApiKey && typeof keyPatch.geminiApiKey === 'string') {
@@ -805,13 +843,17 @@ async function startServer(): Promise<void> {
     const aiSettings = buildAdminAiSettingsPayload();
     logger.info(
       'aiSettings',
-      `Admin updated AI configuration (outputMode=${aiSettings.jarvisOutputMode}, ib=${aiSettings.ibAssistantEnabled}, gemini=${aiSettings.geminiSource}, elevenLabs=${aiSettings.elevenLabsSource}, voiceId=${aiSettings.elevenLabsVoiceId})`
+      `Admin updated AI configuration (outputMode=${aiSettings.jarvisOutputMode}, ib=${aiSettings.ibAssistantEnabled}, gemini=${aiSettings.geminiSource}, elevenLabs=${aiSettings.elevenLabsSource}, voiceId=${aiSettings.elevenLabsVoiceId}, mongoPersisted=${mongoPersisted})`
     );
 
     return res.json({
       ok: true,
       aiSettings,
       config: updatedConfig,
+      mongoPersisted,
+      mongoConfigured: dbStatusAfter.mongoConfigured,
+      mongoReady: dbStatusAfter.mongoReady,
+      ...(persistenceError ? { persistenceError } : {}),
       railwaySynced: railwaySync.synced,
       railwayMessage: railwaySync.message,
     });

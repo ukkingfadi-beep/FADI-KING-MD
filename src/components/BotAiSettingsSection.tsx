@@ -179,10 +179,15 @@ export function BotAiSettingsSection({
         onConfigSynced(data.config);
       }
 
+      const persistenceNote = data.mongoPersisted
+        ? ' Saved permanently to MongoDB.'
+        : data.mongoConfigured === false
+          ? ' Saved to local SQLite (configure MONGODB_URI for cloud persistence across redeploys).'
+          : '';
       const railwayNote = data.railwaySynced ? ' Synced with Railway variables.' : '';
       setFeedback({
         type: 'ok',
-        text: `${successMessage}${railwayNote}`,
+        text: `${successMessage}${persistenceNote}${railwayNote}`,
       });
       await onRefresh();
       return true;
@@ -384,7 +389,7 @@ export function BotAiSettingsSection({
           <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] border border-white/[0.09] text-[#D5D0ED]">
             <Database className="w-3.5 h-3.5 text-[#A78BFA]" />
             <span>
-              Storage: {settings?.dbEngine || 'sqlite'}
+              Storage: {settings?.mongoReady ? 'MongoDB + SQLite' : settings?.dbEngine || 'sqlite'}
               {settings?.persistentVolumeMounted ? ' · Persistent Vol' : ''}
             </span>
           </span>
@@ -400,23 +405,23 @@ export function BotAiSettingsSection({
         </div>
       </div>
 
-      {/* Identity, Language & Automated Brand Promotion Summary */}
+      {/* Identity, Language & Audio-to-Audio Behavior Summary */}
       <div className="rounded-xl bg-[#0A0714]/85 border border-emerald-500/25 p-4 flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3">
           <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <div className="text-xs font-semibold text-white">
-              Official Fadi King Persona · Ultra-Short Casual Pakistani Urdu · DP/Logo/Image Creator
+              Official Fadi King Persona · Audio-to-Audio Voice Notes · Ultra-Short Casual Urdu
             </div>
             <p className="text-[11px] text-[#B8B2D8] leading-relaxed max-w-3xl">
-              Keeps text replies and voice notes brief, direct, and friendly in natural Pakistani
-              Urdu without repetitive ads. Generates requested DPs, logos, and images, and only
-              shares Fadi King&apos;s store, bot, or WhatsApp contact when relevant or requested.
+              Listens to incoming WhatsApp voice notes, replies naturally in the same language as a
+              PTT female voice note using your configured Voice ID, keeps text chats brief in
+              Pakistani Urdu without repetitive ads, and generates DPs/logos on request.
             </p>
           </div>
         </div>
         <span className="text-[10px] font-mono px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-          STRICT FILTERING ON
+          MONGODB-FIRST KEYS
         </span>
       </div>
 

@@ -225,7 +225,21 @@ export interface JarvisReplyOptions {
   recentContext?: string;
   imageBuffer?: Buffer;
   imageMimeType?: string;
+  audioBuffer?: Buffer;
+  audioMimeType?: string;
   isGroup?: boolean;
+}
+
+function normalizeGeminiAudioMimeType(rawMime?: string): string {
+  const base = String(rawMime || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (!base || base === 'application/octet-stream') return 'audio/ogg';
+  if (base === 'audio/m4a' || base === 'audio/x-m4a') return 'audio/mp4';
+  if (base === 'audio/opus') return 'audio/ogg';
+  if (base.startsWith('audio/')) return base;
+  return 'audio/ogg';
 }
 
 export async function generateJarvisReply(
@@ -244,6 +258,8 @@ export async function generateJarvisReply(
 
   const senderName = (opts.senderName || 'Friend').trim() || 'Friend';
   const prompt = userMessage.trim().slice(0, 2200);
+  const hasAudio = Boolean(opts.audioBuffer && opts.audioBuffer.length > 0);
+  const hasImage = Boolean(opts.imageBuffer && opts.imageBuffer.length > 0);
 
   const contextSections: string[] = [];
   if (opts.recentContext?.trim()) {
@@ -252,18 +268,34 @@ export async function generateJarvisReply(
   if (opts.quotedText?.trim()) {
     contextSections.push(`Quoted message:\n"${opts.quotedText.trim().slice(0, 700)}"`);
   }
-  contextSections.push(
-    prompt
-      ? `${senderName} said: ${prompt}`
-      : opts.imageBuffer
-        ? `${senderName} shared an image. Explain or respond helpfully in Pakistani Urdu.`
-        : `${senderName} sent a message. Greet them warmly in Pakistani Urdu and ask how you can help.`
-  );
+  if (hasAudio) {
+    contextSections.push(
+      prompt
+        ? `${senderName} sent an audio/voice note with this note: "${prompt}". Listen carefully to the attached voice note, understand what they said, and answer naturally in the exact same language they spoke.`
+        : `${senderName} sent a voice note. Listen directly to what they said in the attached audio, understand their question or message, and reply naturally and briefly in the exact same language they spoke.`
+    );
+  } else {
+    contextSections.push(
+      prompt
+        ? `${senderName} said: ${prompt}`
+        : hasImage
+          ? `${senderName} shared an image. Explain or respond helpfully in Pakistani Urdu.`
+          : `${senderName} sent a message. Greet them warmly in Pakistani Urdu and ask how you can help.`
+    );
+  }
 
   const parts: Array<
     { text: string } | { inlineData: { mimeType: string; data: string } }
   > = [];
-  if (opts.imageBuffer && opts.imageBuffer.length > 0) {
+  if (hasAudio && opts.audioBuffer) {
+    parts.push({
+      inlineData: {
+        mimeType: normalizeGeminiAudioMimeType(opts.audioMimeType),
+        data: opts.audioBuffer.toString('base64'),
+      },
+    });
+  }
+  if (hasImage && opts.imageBuffer) {
     parts.push({
       inlineData: {
         mimeType: opts.imageMimeType || 'image/jpeg',
@@ -273,10 +305,14 @@ export async function generateJarvisReply(
   }
   parts.push({ text: contextSections.join('\n\n') });
 
+  const languageRule = hasAudio
+    ? 'SAME-LANGUAGE VOICE REPLY RULE: Understand the spoken voice note directly from the audio. Reply naturally, politely, and warmly in the EXACT SAME language and script style the user spoke in the voice note (if Urdu/Hindi use simple conversational Urdu script; if English use natural casual English; if another language use that language).'
+    : 'FRIENDLY CASUAL PAKISTANI URDU: Speak in a warm, relaxed, friendly everyday Pakistani Urdu tone—just like a real person chatting comfortably on WhatsApp. Use simple everyday Urdu script by default, or natural casual Roman Urdu if the user writes in Roman Urdu. Avoid stiff, formal, or bookish Urdu.';
+
   const systemInstruction = [
     'You are the friendly official WhatsApp assistant created by Fadi King (فادی کنگ).',
-    'STRICT IDENTITY RULE: Never mention or use the name "Jarvis", "Gemini", "ChatGPT", "Claude", or any AI model/persona name. If asked who made you, casually say in Pakistani Urdu that Fadi King made you.',
-    'FRIENDLY CASUAL PAKISTANI URDU: Speak in a warm, relaxed, friendly everyday Pakistani Urdu tone—just like a real person chatting comfortably on WhatsApp. Use simple everyday Urdu script by default, or natural casual Roman Urdu if the user writes in Roman Urdu. Avoid stiff, formal, or bookish Urdu.',
+    'STRICT IDENTITY RULE: Never mention or use the name "Jarvis", "Gemini", "ChatGPT", "Claude", or any AI model/persona name. If asked who made you, casually say that Fadi King made you.',
+    languageRule,
     'CONCISE & ULTRA-SHORT: Keep every reply ultra-short, direct, and to the point (1-2 brief sentences, ideally under 25 words for normal chat). Never write long paragraphs, robotic intros, or unnecessary details unless the user explicitly asks for a detailed explanation.',
     'NO REPETITIVE PROMO: Do NOT attach ads, store links, bot links, or developer phone numbers to normal everyday replies. Only mention Fadi King’s store (https://fadi-king-store11.vercel.app/), bot (https://fadi-king-md-production.up.railway.app), or WhatsApp (+92 306 5001442) if the user specifically asks for tools, apps, a bot, website help, or Fadi King’s contact.',
     'VOICE-FRIENDLY STYLE: Avoid markdown (*, _, `), bullet lists, and heavy emojis so your answer works naturally as both a short chat reply and a short WhatsApp voice note.',

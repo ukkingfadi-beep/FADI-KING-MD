@@ -79,6 +79,7 @@ let mongoClient: MongoClient | null = null;
 let mongoDb: ReturnType<MongoClient['db']> | null = null;
 let mongoCollection: Collection<FkmdStoreDoc> | null = null;
 let mongoReady = false;
+let mongoLastError: string | null = null;
 let mongoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let mongoConnectInFlight: Promise<ReturnType<MongoClient['db']> | null> | null = null;
 let dbInitialized = false;
@@ -222,8 +223,11 @@ function enqueueKeyWrite(key: string, op: () => Promise<void>): void {
 function writeRemoteKey(key: string, parsedPayload: unknown, serialized: string, onlyIfMissing: boolean): void {
   const cleanKey = String(key);
 
-  if (mongoCollection && mongoReady) {
+  if (resolveMongoUri()) {
     enqueueKeyWrite(cleanKey, async () => {
+      if (!mongoCollection || !mongoReady) {
+        await ensureMongoConnection({ silentOnFailure: true });
+      }
       if (!mongoCollection || !mongoReady) return;
       try {
         if (onlyIfMissing) {
@@ -443,6 +447,7 @@ async function tryConnectAndHydrateMongo(
     mongoDb = database;
     mongoCollection = collection;
     mongoReady = true;
+    mongoLastError = null;
     dbInitialized = true;
     dirtyRemoteKeys.clear();
     client.on('topologyClosed', () => {
@@ -467,10 +472,11 @@ async function tryConnectAndHydrateMongo(
     mongoDb = null;
     mongoCollection = null;
     mongoReady = false;
+    mongoLastError = formatMongoConnectError(err);
     if (!options?.silentOnFailure) {
       logger.warn(
         'database',
-        `MongoDB unavailable (${formatMongoConnectError(err)}). Retrying MongoDB connection in background.`
+        `MongoDB unavailable (${mongoLastError}). Retrying MongoDB connection in background.`
       );
     }
     return null;
@@ -672,12 +678,166 @@ export async function closeDatabase(): Promise<void> {
   }
 }
 
+export async function persistStoreKeyNow(
+  key: string,
+  value: unknown
+): Promise<{
+  persistedToMongo: boolean;
+  persistedToPostgres: boolean;
+  mongoConfigured: boolean;
+  error?: string;
+}> {
+  const cleanKey = String(key);
+  const serialized = JSON.stringify(value);
+  const parsedPayload = JSON.parse(serialized) as unknown;
+  const now = new Date().toISOString();
+
+  try {
+    const db = getSqliteDb();
+    db.prepare(
+      `INSERT INTO fkmd_store (store_key, payload, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(store_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`
+    ).run(cleanKey, serialized, now);
+  } catch (err) {
+    logger.warn('database', `SQLite immediate write failed for "${cleanKey}": ${(err as Error).message}`);
+  }
+
+  const prevMongoWrite = pendingWriteQueue.get(cleanKey);
+  if (prevMongoWrite) {
+    await prevMongoWrite.catch(() => {});
+  }
+  const prevPgWrite = pendingWriteQueue.get(`pg:${cleanKey}`);
+  if (prevPgWrite) {
+    await prevPgWrite.catch(() => {});
+  }
+
+  const mongoConfigured = Boolean(resolveMongoUri());
+  let persistedToMongo = false;
+  let persistedToPostgres = false;
+  let error: string | undefined;
+
+  if (mongoConfigured) {
+    try {
+      if (!mongoCollection || !mongoReady) {
+        await ensureMongoConnection({ silentOnFailure: true });
+      }
+      if (mongoCollection && mongoReady) {
+        await mongoCollection.updateOne(
+          { store_key: cleanKey },
+          {
+            $set: {
+              store_key: cleanKey,
+              payload: parsedPayload,
+              updated_at: new Date(),
+            },
+          },
+          { upsert: true }
+        );
+        dirtyRemoteKeys.delete(cleanKey);
+        persistedToMongo = true;
+      } else if (mongoLastError) {
+        error = mongoLastError;
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+      logger.warn('database', `Direct MongoDB write failed for "${cleanKey}": ${error}`);
+    }
+  }
+
+  if (pgPool && pgReady) {
+    try {
+      await pgPool.query(
+        `INSERT INTO fkmd_store (store_key, payload, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT(store_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+        [cleanKey, serialized]
+      );
+      persistedToPostgres = true;
+    } catch (err) {
+      const pgErr = err instanceof Error ? err.message : String(err);
+      error = error || pgErr;
+      logger.warn('database', `Direct PostgreSQL write failed for "${cleanKey}": ${pgErr}`);
+    }
+  }
+
+  return {
+    persistedToMongo,
+    persistedToPostgres,
+    mongoConfigured,
+    ...(error ? { error } : {}),
+  };
+}
+
+export async function refreshStoreKeysFromRemote(keys?: string[]): Promise<{
+  synced: boolean;
+  count: number;
+  engine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite';
+}> {
+  const db = getSqliteDb();
+  const cleanKeys = Array.isArray(keys) ? keys.map((k) => String(k).trim()).filter(Boolean) : [];
+  const mongoUri = resolveMongoUri();
+
+  if (mongoUri) {
+    if (!mongoCollection || !mongoReady) {
+      await ensureMongoConnection({ silentOnFailure: true });
+    }
+    if (mongoCollection && mongoReady) {
+      const filter = cleanKeys.length > 0 ? { store_key: { $in: cleanKeys } } : {};
+      const docs = await mongoCollection
+        .find(filter, { projection: { _id: 0, store_key: 1, payload: 1 } })
+        .toArray();
+      const upsertLocal = db.prepare(
+        `INSERT INTO fkmd_store (store_key, payload, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(store_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`
+      );
+      const now = new Date().toISOString();
+      for (const doc of docs) {
+        if (!doc?.store_key) continue;
+        upsertLocal.run(String(doc.store_key), JSON.stringify(doc.payload), now);
+      }
+      notifyHydrationHooks();
+      return { synced: true, count: docs.length, engine: 'mongodb+sqlite' };
+    }
+  }
+
+  if (pgPool && pgReady) {
+    const rowsRes =
+      cleanKeys.length > 0
+        ? await pgPool.query<{ store_key: string; payload: unknown }>(
+            'SELECT store_key, payload FROM fkmd_store WHERE store_key = ANY($1::text[])',
+            [cleanKeys]
+          )
+        : await pgPool.query<{ store_key: string; payload: unknown }>(
+            'SELECT store_key, payload FROM fkmd_store'
+          );
+    const upsertLocal = db.prepare(
+      `INSERT INTO fkmd_store (store_key, payload, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(store_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`
+    );
+    const now = new Date().toISOString();
+    for (const row of rowsRes.rows) {
+      upsertLocal.run(String(row.store_key), JSON.stringify(row.payload), now);
+    }
+    notifyHydrationHooks();
+    return { synced: true, count: rowsRes.rows.length, engine: 'postgres+sqlite' };
+  }
+
+  notifyHydrationHooks();
+  return { synced: false, count: 0, engine: 'sqlite' };
+}
+
 export function getDatabaseStatus(): {
   engine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite';
   dataDir: string;
   sessionDir: string;
   persistentVolumeMounted: boolean;
   mongoConfigured: boolean;
+  mongoReady: boolean;
+  mongoDbName: string | null;
+  mongoLastError: string | null;
   postgresConfigured: boolean;
 } {
   const engine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite' =
@@ -686,12 +846,16 @@ export function getDatabaseStatus(): {
       : pgPool && pgReady
         ? 'postgres+sqlite'
         : 'sqlite';
+  const mongoConfigured = Boolean(resolveMongoUri());
   return {
     engine,
     dataDir: resolveDataDir(),
     sessionDir: resolveSessionDir(),
     persistentVolumeMounted: Boolean(resolvePersistentVolumeDir()),
-    mongoConfigured: Boolean(resolveMongoUri()),
+    mongoConfigured,
+    mongoReady: isMongoReady(),
+    mongoDbName: mongoConfigured ? resolveMongoDbName() : null,
+    mongoLastError,
     postgresConfigured: Boolean(process.env.DATABASE_URL?.trim()),
   };
 }

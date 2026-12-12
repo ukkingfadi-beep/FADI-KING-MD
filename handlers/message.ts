@@ -689,7 +689,17 @@ export async function handleIncomingMessage(
         hasValidMediaPayload(unwrappedMsg) &&
         !isViewOnceMediaMessage(msg.message)
     );
-    if (!body && !hasIncomingImage) return;
+    const incomingAudioMsg = unwrappedMsg?.audioMessage;
+    const incomingAudioId = msg.key.id || '';
+    const hasIncomingAudio = Boolean(
+      incomingAudioMsg &&
+        hasValidMediaPayload(unwrappedMsg) &&
+        !isViewOnceMediaMessage(msg.message) &&
+        !isBotGeneratedVoiceMsgId(incomingAudioId) &&
+        !isReplyToConvertedVoiceSource(incomingAudioMsg.contextInfo?.stanzaId) &&
+        (!incomingAudioMsg.seconds || incomingAudioMsg.seconds <= 180)
+    );
+    if (!body && !hasIncomingImage && !hasIncomingAudio) return;
 
     const activePrefix = cfg.prefix;
     const supportedPrefixes = Array.from(new Set([activePrefix, '.', '/']));
@@ -709,7 +719,7 @@ export async function handleIncomingMessage(
       }
       // If the active paired user has Auto-IB-Forward enabled and posts a non-command link/text inside the Bot's own IB,
       // dispatch it automatically to all Open GCs with Anti-Delete Lock!
-      if (!isGroup && isActivePairedUser && cfg.autoForwardIbToOpenGcs) {
+      if (body && !isGroup && isActivePairedUser && cfg.autoForwardIbToOpenGcs) {
         const ownBotPhone = normalizePhone(jidUserPart(sock.user?.id));
         const chatPhone = normalizePhone(jidUserPart(chatId));
         const isOwnBotInbox = Boolean(ownBotPhone && chatPhone === ownBotPhone);
@@ -756,7 +766,7 @@ export async function handleIncomingMessage(
         !bannedEntry &&
         (cfg.mode !== 'self' || isActivePairedUser) &&
         !isBotOwnEcho &&
-        (body.trim().length > 0 || hasIncomingImage);
+        (body.trim().length > 0 || hasIncomingImage || hasIncomingAudio);
 
       if (!shouldReplyInActivatedChat) {
         return;
@@ -793,16 +803,22 @@ export async function handleIncomingMessage(
         const startedAt = Date.now();
         if (cfg.humanDelayEnabled) {
           void sock
-            .sendPresenceUpdate(outputMode === 'voice_only' ? 'recording' : 'composing', chatId)
+            .sendPresenceUpdate(
+              outputMode === 'voice_only' || hasIncomingAudio ? 'recording' : 'composing',
+              chatId
+            )
             .catch(() => {});
         }
 
+        const MAX_ASSISTANT_AUDIO_BYTES = 15 * 1024 * 1024;
         const botJids = await getBotJids(sock);
         const promptClean = stripBotMentionFromText(body, botJids);
         const quotedMsg = extractQuotedMessage(msg);
         const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
         let imageBuffer: Buffer | undefined;
         let imageMimeType: string | undefined;
+        let audioBuffer: Buffer | undefined;
+        let audioMimeType: string | undefined;
 
         if (
           unwrappedMsg?.imageMessage &&
@@ -814,6 +830,18 @@ export async function handleIncomingMessage(
             imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
           } catch {
             // Fall back to text-only prompt if image download fails
+          }
+        } else if (hasIncomingAudio && incomingAudioMsg) {
+          try {
+            const downloaded = await downloadMessageMedia(sock, msg);
+            if (downloaded.length > 0 && downloaded.length <= MAX_ASSISTANT_AUDIO_BYTES) {
+              audioBuffer = downloaded;
+              audioMimeType = incomingAudioMsg.mimetype || 'audio/ogg; codecs=opus';
+            } else if (downloaded.length > MAX_ASSISTANT_AUDIO_BYTES) {
+              logger.warn('assistant', `Skipping oversized incoming audio in ${chatId} (${downloaded.length} bytes)`);
+            }
+          } catch (audioDlErr) {
+            logger.warn('assistant', `Failed downloading incoming audio in ${chatId}: ${(audioDlErr as Error).message}`);
           }
         } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
           const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
@@ -827,7 +855,30 @@ export async function handleIncomingMessage(
             } catch {
               // Fall back to text-only prompt if quoted image download fails
             }
+          } else if (
+            innerQuoted?.audioMessage &&
+            (!innerQuoted.audioMessage.seconds || innerQuoted.audioMessage.seconds <= 180)
+          ) {
+            try {
+              const downloadedQuotedAudio = await downloadMessageMedia(sock, {
+                key: msg.key,
+                message: innerQuoted,
+              });
+              if (
+                downloadedQuotedAudio.length > 0 &&
+                downloadedQuotedAudio.length <= MAX_ASSISTANT_AUDIO_BYTES
+              ) {
+                audioBuffer = downloadedQuotedAudio;
+                audioMimeType = innerQuoted.audioMessage.mimetype || 'audio/ogg; codecs=opus';
+              }
+            } catch {
+              // Fall back to text-only prompt if quoted audio download fails
+            }
           }
+        }
+
+        if (!promptClean && !imageBuffer && !audioBuffer) {
+          return;
         }
 
         const mentionCandidate = isGroup
@@ -954,8 +1005,14 @@ export async function handleIncomingMessage(
           recentContext: priorHistory || undefined,
           imageBuffer,
           imageMimeType,
+          audioBuffer,
+          audioMimeType,
           isGroup,
         });
+
+        const isAudioInput = Boolean(audioBuffer && audioBuffer.length > 0);
+        const wantsVoiceForReply = wantsVoiceOutput || isAudioInput;
+        const wantsTextForReply = isAudioInput ? outputMode === 'both' : wantsTextOutput;
 
         const promoReplyText = appendFadiKingPromoIfRelevant(coreReply, promptClean);
         const finalText =
@@ -965,7 +1022,7 @@ export async function handleIncomingMessage(
               : `@${mentionHandle} ${promoReplyText}`
             : promoReplyText;
 
-        const voicePromise = wantsVoiceOutput
+        const voicePromise = wantsVoiceForReply
           ? synthesizeJarvisFemaleVoice(coreReply, { includePromo: false }).catch((voiceErr) => {
               logger.warn('assistant', `Female voice synthesis failed: ${(voiceErr as Error).message}`);
               return null;
@@ -978,7 +1035,7 @@ export async function handleIncomingMessage(
           await new Promise((r) => setTimeout(r, targetDelay - elapsed));
         }
 
-        if (wantsTextOutput) {
+        if (wantsTextForReply) {
           const sentText = await sendWithTimeout(
             sock,
             chatId,
@@ -996,7 +1053,7 @@ export async function handleIncomingMessage(
           }
         }
 
-        if (wantsVoiceOutput) {
+        if (wantsVoiceForReply) {
           const voiceNote = await voicePromise;
           if (voiceNote && voiceNote.buffer.length > 0) {
             const sentVoice = await pacedSendMessage(
@@ -1015,14 +1072,28 @@ export async function handleIncomingMessage(
               markBotGeneratedVoiceMsgId(sentVoice.key.id);
               rememberAiBotSentMsgId(sentVoice.key.id);
             }
-            if (!wantsTextOutput && isGroup) {
+            if (!wantsTextForReply && isGroup) {
               recordChatMessage(chatId, 'bot@assistant', 'Fadi King Assistant', '[Female Voice Reply]');
             }
             logger.cmd(
               'assistant',
-              `Replied in ${chatId} (${outputMode}: ${voiceNote.provider} voice ${voiceNote.voiceId})`
+              `Replied in ${chatId} (${isAudioInput ? 'audio-to-audio' : outputMode}: ${voiceNote.provider} voice ${voiceNote.voiceId})`
             );
-          } else if (!wantsTextOutput) {
+          } else if (isAudioInput && outputMode === 'text_only') {
+            // If incoming audio-to-audio voice synthesis fails under text_only, still deliver text response
+            const sentFallbackText = await sendWithTimeout(
+              sock,
+              chatId,
+              {
+                text: finalText,
+                ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+              },
+              { quoted: msg }
+            );
+            if (sentFallbackText?.key?.id) {
+              rememberAiBotSentMsgId(sentFallbackText.key.id);
+            }
+          } else if (!wantsTextForReply) {
             logger.warn(
               'assistant',
               `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text fallback blocked.`

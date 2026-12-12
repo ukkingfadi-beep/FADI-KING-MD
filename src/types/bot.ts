@@ -58,6 +58,9 @@ export interface AdminAiSettingsView {
   groupActivations?: Array<{ groupId: string; aiEnabled: boolean }>;
   dbEngine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite';
   persistentVolumeMounted: boolean;
+  mongoConfigured?: boolean;
+  mongoReady?: boolean;
+  mongoDbName?: string | null;
   railwayApiConfigured: boolean;
   updatedAt: string | null;
 }
