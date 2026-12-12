@@ -53,6 +53,7 @@ const DEFAULT_BOT_CONFIG_FORM: BotConfigView = {
   autoForwardIbToOpenGcs: false,
   autoReact: false,
   aiEnabled: false,
+  ibAssistantEnabled: false,
   jarvisEnabled: false,
   jarvisOutputMode: 'both',
   alwaysOnline: false,
@@ -126,6 +127,9 @@ function normalizeBotConfigForm(cfg: Partial<BotConfigView>): BotConfigView {
     ),
     autoReact: Boolean(cfg.autoReact ?? DEFAULT_BOT_CONFIG_FORM.autoReact),
     aiEnabled: Boolean(cfg.aiEnabled ?? DEFAULT_BOT_CONFIG_FORM.aiEnabled),
+    ibAssistantEnabled: Boolean(
+      cfg.ibAssistantEnabled ?? cfg.aiEnabled ?? DEFAULT_BOT_CONFIG_FORM.ibAssistantEnabled
+    ),
     jarvisEnabled: Boolean(cfg.jarvisEnabled ?? DEFAULT_BOT_CONFIG_FORM.jarvisEnabled),
     jarvisOutputMode:
       cfg.jarvisOutputMode === 'text_only' ||
@@ -461,12 +465,14 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
       <BotAiSettingsSection
         adminToken={adminToken}
         config={config}
+        groups={groups}
         onRefresh={onRefresh}
         onConfigSynced={(nextCfg) => {
           setForm((prev) => {
             const patched = normalizeBotConfigForm({
               ...prev,
               jarvisOutputMode: nextCfg.jarvisOutputMode ?? prev.jarvisOutputMode,
+              ibAssistantEnabled: nextCfg.ibAssistantEnabled ?? prev.ibAssistantEnabled,
               jarvisEnabled: nextCfg.jarvisEnabled ?? prev.jarvisEnabled,
               aiEnabled: nextCfg.aiEnabled ?? prev.aiEnabled,
             });
@@ -994,21 +1000,16 @@ export function BotControls({ config, groups, adminToken, onRefresh }: BotContro
               <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={form.aiEnabled}
-                  onChange={(e) => updateForm({ aiEnabled: e.target.checked })}
+                  checked={Boolean(form.ibAssistantEnabled ?? form.aiEnabled)}
+                  onChange={(e) =>
+                    updateForm({
+                      ibAssistantEnabled: e.target.checked,
+                      aiEnabled: e.target.checked,
+                    })
+                  }
                   className="w-4 h-4 accent-[#8B5CF6]"
                 />
-                AI Assistant Auto-Replies (.ai on/off)
-              </label>
-
-              <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(form.jarvisEnabled)}
-                  onChange={(e) => updateForm({ jarvisEnabled: e.target.checked })}
-                  className="w-4 h-4 accent-[#8B5CF6]"
-                />
-                Jarvis Female AI Auto-Reply (.jarvis on/off)
+                Fadi King IB Assistant — Private DMs Only (.ai on/off)
               </label>
 
               <label className="inline-flex items-center gap-2.5 text-sm text-[#D5D0ED] cursor-pointer">

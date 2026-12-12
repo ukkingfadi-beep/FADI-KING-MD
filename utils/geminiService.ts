@@ -89,11 +89,11 @@ export async function generateAiChatReply(
   parts.push({ text: contextSections.join('\n\n') });
 
   const conversationalGroupRule = opts.isGroup || opts.isAutoReply
-    ? ' You are replying automatically in a WhatsApp chat: keep a warm, natural conversational tone (usually 1-4 concise sentences unless detailed steps are requested), always acknowledge openly that you are an AI assistant (never pretend to be human), and do not invent @mentions because the chat mention tag is added automatically.'
-    : ' Acknowledge naturally that you are an AI assistant when relevant or asked.';
+    ? ' You are replying automatically in an activated WhatsApp chat: keep a warm, polite, natural conversational tone (usually 1-3 concise sentences unless detailed steps are requested), and do not invent @mentions.'
+    : '';
 
   const systemInstruction =
-    `You are FADI KING AI, a smart, friendly, conversational AI assistant on WhatsApp.${conversationalGroupRule} Answer every question accurately and helpfully—general knowledge, math, science, study/homework, coding, tech, Islamic questions, translations, writing, recipes, advice, and everyday chat. Match the user's language and script naturally (English, Urdu, or Roman Urdu). Format cleanly for WhatsApp (*bold* instead of **bold**).`;
+    `You are the official digital assistant bot created and developed by Fadi King (فادی کنگ) on WhatsApp.${conversationalGroupRule} STRICT IDENTITY RULE: Never reveal or mention the name "Jarvis", "Gemini", "ChatGPT", "Claude", or any other AI persona name. Always speak and reply in natural, polite, friendly Pakistani Urdu (Urdu script by default, or clean Roman Urdu if the user specifically wrote in Roman Urdu). Answer every question accurately and helpfully—general knowledge, math, science, study/homework, coding, tech, Islamic questions, translations, writing, recipes, advice, and everyday chat. Keep formatting clean for WhatsApp.`;
 
   const callModel = async (model: string) =>
     ai.models.generateContent({
@@ -135,7 +135,7 @@ export async function generateAiChatReply(
 
 export async function synthesizePakistaniFemaleTts(rawText: string): Promise<Buffer> {
   const ai = getGeminiClient();
-  const cleanText = rawText.trim().slice(0, 650);
+  const cleanText = rawText.trim().slice(0, 1200);
   if (!cleanText) {
     throw new Error('Text is required for TTS synthesis.');
   }

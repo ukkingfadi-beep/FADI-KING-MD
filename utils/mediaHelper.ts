@@ -1447,7 +1447,7 @@ function computeInitials(name: string, phone: string): string {
   return digits.slice(-2) || 'FK';
 }
 
-function resolveBundledWelcomeFonts(): string[] {
+export function resolveBundledWelcomeFonts(): string[] {
   const fontDir = path.resolve(process.cwd(), 'assets/fonts');
   const candidates = [
     path.join(fontDir, 'NotoSans-Regular.ttf'),

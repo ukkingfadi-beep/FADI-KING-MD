@@ -2,12 +2,18 @@ import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { loadConfig, normalizePhone } from '../config/bot.config.ts';
 import { findCommand } from '../commands/index.ts';
 import type { CommandContext } from '../commands/types.ts';
-import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
+import { isGeminiConfigured } from '../utils/geminiService.ts';
 import {
+  appendFadiKingPromo,
   generateJarvisReply,
+  sanitizePersonaText,
   stripBotMentionFromText,
   synthesizeJarvisFemaleVoice,
 } from '../utils/jarvisService.ts';
+import {
+  detectAndParseImageIntent,
+  generateCustomVisualPng,
+} from '../utils/aiImageGenerator.ts';
 import {
   extractBodyText,
   extractContextInfo,
@@ -196,10 +202,8 @@ const afkNoticeCooldown = new Map<string, number>();
 const bannedNoticeCooldown = new Map<string, number>();
 const ownerDeniedNoticeCooldown = new Map<string, number>();
 const autoReactChatCooldown = new Map<string, number>();
-const jarvisChatCooldown = new Map<string, number>();
-const jarvisInFlightChats = new Set<string>();
-const aiAutoReplyChatCooldown = new Map<string, number>();
-const aiAutoReplyInFlightChats = new Set<string>();
+const assistantChatCooldown = new Map<string, number>();
+const assistantInFlightChats = new Set<string>();
 let lastMissingGeminiWarnAt = 0;
 
 function rememberAiBotSentMsgId(id: string | undefined | null): void {
@@ -680,7 +684,12 @@ export async function handleIncomingMessage(
       }
     }
 
-    if (!body) return;
+    const hasIncomingImage = Boolean(
+      unwrappedMsg?.imageMessage &&
+        hasValidMediaPayload(unwrappedMsg) &&
+        !isViewOnceMediaMessage(msg.message)
+    );
+    if (!body && !hasIncomingImage) return;
 
     const activePrefix = cfg.prefix;
     const supportedPrefixes = Array.from(new Set([activePrefix, '.', '/']));
@@ -718,123 +727,142 @@ export async function handleIncomingMessage(
         }
       }
 
-      // AI Auto-Reply:
-      // - In Groups: ONLY reply in groups where AI was explicitly turned ON (groupCfg.aiEnabled === true), and answer every question/message!
-      // - In Private DMs/IB: reply when global cfg.aiEnabled is ON.
+      // Strict Chat Activation & Scope Control:
+      // - In Groups: strictly reply ONLY in groups where groupCfg.aiEnabled === true.
+      // - In Private IB / DMs: strictly reply ONLY when cfg.ibAssistantEnabled === true (responds to all users in IB).
+      // - Unactivated groups and unactivated DMs silently ignore/drop all incoming conversational messages.
       const msgId = msg.key.id || '';
-      const isBotOwnAiEcho =
+      const isBotOwnEcho =
         (msgId && (aiBotSentMsgIds.has(msgId) || isBotGeneratedVoiceMsgId(msgId))) ||
-        body.startsWith('🎙️ *Jarvis Female AI') ||
-        body.startsWith('🤖 *Group AI Auto-Reply') ||
-        body.startsWith('🤖 *Group AI:') ||
-        body.startsWith('🤖 *DM AI') ||
+        body.startsWith('🎙️ *Fadi King') ||
+        body.startsWith('🤖 *Fadi King') ||
+        body.startsWith('🤖 *Group Assistant') ||
+        body.startsWith('🤖 *IB Assistant') ||
         body.startsWith('Command error (') ||
         body.startsWith('Access Denied:') ||
         body.startsWith('Group Admin or Owner');
 
-      // Jarvis Female AI: when ON, reply to every incoming user message (DM, reply, or group)
-      // while strictly ignoring bot's own messages, newsletters/broadcasts, and dot commands
       const isNewsletterOrBroadcast =
         chatId.endsWith('@newsletter') || chatId.endsWith('@broadcast');
-      const outputMode = cfg.jarvisOutputMode || 'both';
-      const wantsTextOutput = outputMode === 'text_only' || outputMode === 'both';
-      const wantsVoiceOutput = outputMode === 'voice_only' || outputMode === 'both';
+      const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;
+      const isChatActivated = isGroup
+        ? Boolean(groupCfg?.aiEnabled)
+        : Boolean(cfg.ibAssistantEnabled);
 
-      if (
-        cfg.jarvisEnabled &&
+      const shouldReplyInActivatedChat =
+        isChatActivated &&
         !isNewsletterOrBroadcast &&
         !msg.key.fromMe &&
         !bannedEntry &&
         (cfg.mode !== 'self' || isActivePairedUser) &&
-        !isBotOwnAiEcho &&
-        body.trim().length > 0
-      ) {
-        if (jarvisInFlightChats.has(chatId)) {
-          return;
+        !isBotOwnEcho &&
+        (body.trim().length > 0 || hasIncomingImage);
+
+      if (!shouldReplyInActivatedChat) {
+        return;
+      }
+
+      if (assistantInFlightChats.has(chatId)) {
+        return;
+      }
+      const now = Date.now();
+      const lastReplyAt = assistantChatCooldown.get(chatId) || 0;
+      if (now - lastReplyAt < 4000) {
+        return;
+      }
+      assistantChatCooldown.set(chatId, now);
+      if (assistantChatCooldown.size > 400) {
+        const oldest = assistantChatCooldown.keys().next().value;
+        if (oldest) assistantChatCooldown.delete(oldest);
+      }
+
+      if (!isGeminiConfigured()) {
+        if (now - lastMissingGeminiWarnAt >= 60_000) {
+          lastMissingGeminiWarnAt = now;
+          logger.warn('assistant', `Assistant is activated in ${chatId} but GEMINI_API_KEY is not configured.`);
         }
-        const now = Date.now();
-        const lastJarvisAt = jarvisChatCooldown.get(chatId) || 0;
-        if (now - lastJarvisAt < 4000) {
-          return;
-        }
-        jarvisChatCooldown.set(chatId, now);
-        if (jarvisChatCooldown.size > 400) {
-          const oldest = jarvisChatCooldown.keys().next().value;
-          if (oldest) jarvisChatCooldown.delete(oldest);
+        return;
+      }
+
+      const outputMode = cfg.jarvisOutputMode || 'both';
+      const wantsTextOutput = outputMode === 'text_only' || outputMode === 'both';
+      const wantsVoiceOutput = outputMode === 'voice_only' || outputMode === 'both';
+
+      assistantInFlightChats.add(chatId);
+      try {
+        const startedAt = Date.now();
+        if (cfg.humanDelayEnabled) {
+          void sock
+            .sendPresenceUpdate(outputMode === 'voice_only' ? 'recording' : 'composing', chatId)
+            .catch(() => {});
         }
 
-        if (!isGeminiConfigured()) {
-          if (now - lastMissingGeminiWarnAt >= 60_000) {
-            lastMissingGeminiWarnAt = now;
-            logger.warn('jarvis', `Jarvis is ON in ${chatId} but GEMINI_API_KEY is not configured.`);
+        const botJids = await getBotJids(sock);
+        const promptClean = stripBotMentionFromText(body, botJids);
+        const quotedMsg = extractQuotedMessage(msg);
+        const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
+        let imageBuffer: Buffer | undefined;
+        let imageMimeType: string | undefined;
+
+        if (
+          unwrappedMsg?.imageMessage &&
+          hasValidMediaPayload(unwrappedMsg) &&
+          !isViewOnceMediaMessage(msg.message)
+        ) {
+          try {
+            imageBuffer = await downloadMessageMedia(sock, msg);
+            imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
+          } catch {
+            // Fall back to text-only prompt if image download fails
           }
-          return;
-        }
-
-        jarvisInFlightChats.add(chatId);
-        try {
-          const startedAt = Date.now();
-          if (cfg.humanDelayEnabled) {
-            void sock
-              .sendPresenceUpdate(outputMode === 'voice_only' ? 'recording' : 'composing', chatId)
-              .catch(() => {});
-          }
-
-          const botJids = await getBotJids(sock);
-          const promptClean = stripBotMentionFromText(body, botJids);
-          const quotedMsg = extractQuotedMessage(msg);
-          const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
-          let imageBuffer: Buffer | undefined;
-          let imageMimeType: string | undefined;
-
-          if (
-            unwrappedMsg?.imageMessage &&
-            hasValidMediaPayload(unwrappedMsg) &&
-            !isViewOnceMediaMessage(msg.message)
-          ) {
+        } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
+          const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
+          if (innerQuoted?.imageMessage) {
             try {
-              imageBuffer = await downloadMessageMedia(sock, msg);
-              imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
+              imageBuffer = await downloadMessageMedia(sock, {
+                key: msg.key,
+                message: innerQuoted,
+              });
+              imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
             } catch {
-              // Fall back to text-only prompt if image download fails
-            }
-          } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
-            const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
-            if (innerQuoted?.imageMessage) {
-              try {
-                imageBuffer = await downloadMessageMedia(sock, {
-                  key: msg.key,
-                  message: innerQuoted,
-                });
-                imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
-              } catch {
-                // Fall back to text-only prompt if quoted image download fails
-              }
+              // Fall back to text-only prompt if quoted image download fails
             }
           }
+        }
 
-          const recentHistory = isGroup ? getRecentChatMessages(chatId, 6) : [];
-          const priorHistory =
-            recentHistory.length > 1
-              ? recentHistory
-                  .slice(0, -1)
-                  .map((m) => `${m.senderName}: ${m.text}`)
-                  .join('\n')
-              : '';
+        const mentionCandidate = isGroup
+          ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
+            senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
+            (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
+          : '';
+        const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
+        const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
+        const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-          const jarvisReply = await generateJarvisReply(promptClean, {
-            senderName: msg.pushName || 'Friend',
-            quotedText: quotedText || undefined,
-            recentContext: priorHistory || undefined,
-            imageBuffer,
-            imageMimeType,
-            isGroup,
+        // Check if user requested a DP, logo, or custom image
+        const imageIntent = promptClean ? await detectAndParseImageIntent(promptClean) : null;
+
+        if (imageIntent?.shouldGenerate) {
+          const pngBuffer = await generateCustomVisualPng({
+            kind: imageIntent.kind,
+            userPrompt: promptClean,
+            visualPrompt: imageIntent.visualPrompt,
+            titleText: imageIntent.titleText,
+            subtitleText: imageIntent.subtitleText,
+            primaryColor: imageIntent.primaryColor,
+            accentColor: imageIntent.accentColor,
           });
 
-          // Synthesize female voice ONLY when outputMode requires audio (no wasted TTS in text_only mode)
+          const introText = sanitizePersonaText(imageIntent.urduIntro);
+          const promoCaption = appendFadiKingPromo(introText);
+          const finalCaption =
+            isGroup && mentionHandle && !new RegExp(`@${escapedHandle}\\b`).test(promoCaption)
+              ? `@${mentionHandle} ${promoCaption}`
+              : promoCaption;
+
           const voicePromise = wantsVoiceOutput
-            ? synthesizeJarvisFemaleVoice(jarvisReply).catch((voiceErr) => {
-                logger.warn('jarvis', `Jarvis voice synthesis failed: ${(voiceErr as Error).message}`);
+            ? synthesizeJarvisFemaleVoice(introText, { includePromo: true }).catch((voiceErr) => {
+                logger.warn('assistant', `Image voice intro synthesis failed: ${(voiceErr as Error).message}`);
                 return null;
               })
             : Promise.resolve(null);
@@ -845,36 +873,33 @@ export async function handleIncomingMessage(
             await new Promise((r) => setTimeout(r, targetDelay - elapsed));
           }
 
-          const mentionCandidate = isGroup
-            ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
-              senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
-              (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
-            : '';
-          const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
-          const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
-          const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const finalText =
-            isGroup && mentionHandle
-              ? new RegExp(`@${escapedHandle}\\b`).test(jarvisReply)
-                ? jarvisReply
-                : `@${mentionHandle} ${jarvisReply}`
-              : jarvisReply;
-
           if (wantsTextOutput) {
-            const sentText = await sendWithTimeout(
+            const sentImg = await pacedSendMessage(
               sock,
               chatId,
               {
-                text: finalText,
+                image: pngBuffer,
+                caption: finalCaption,
                 ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
               },
               { quoted: msg }
             );
-            if (sentText?.key?.id) {
-              rememberAiBotSentMsgId(sentText.key.id);
+            if (sentImg?.key?.id) {
+              rememberAiBotSentMsgId(sentImg.key.id);
             }
             if (isGroup) {
-              recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', finalText);
+              recordChatMessage(chatId, 'bot@assistant', 'Fadi King Assistant', finalCaption);
+            }
+          } else {
+            // voice_only mode: deliver the generated visual without text caption, plus PTT female voice note
+            const sentImgOnly = await pacedSendMessage(
+              sock,
+              chatId,
+              { image: pngBuffer },
+              { quoted: msg }
+            );
+            if (sentImgOnly?.key?.id) {
+              rememberAiBotSentMsgId(sentImgOnly.key.id);
             }
           }
 
@@ -898,216 +923,127 @@ export async function handleIncomingMessage(
                 rememberAiBotSentMsgId(sentVoice.key.id);
               }
               if (!wantsTextOutput && isGroup) {
-                recordChatMessage(chatId, 'bot@jarvis', 'Jarvis', '[Female Voice Reply]');
+                recordChatMessage(chatId, 'bot@assistant', 'Fadi King Assistant', '[Generated Image + Voice Reply]');
               }
-              logger.cmd(
-                'jarvis',
-                `Replied to message in ${chatId} (${outputMode}: ${voiceNote.provider} voice ${voiceNote.voiceId})`
-              );
             } else if (!wantsTextOutput) {
               logger.warn(
-                'jarvis',
-                `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text fallback blocked.`
+                'assistant',
+                `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text caption blocked.`
               );
-            } else {
-              logger.cmd('jarvis', `Replied to message in ${chatId} (both mode: text delivered, voice unavailable)`);
             }
-          } else {
-            logger.cmd('jarvis', `Replied to message in ${chatId} (strict text_only mode)`);
           }
 
           if (cfg.humanDelayEnabled) {
             void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
           }
-        } catch (jarvisErr) {
-          logger.error('jarvis', `Jarvis auto-reply error: ${(jarvisErr as Error).message}`);
-          if (isTransportDisconnectError(jarvisErr)) {
-            onConnectionLost?.(jarvisErr);
-          }
-        } finally {
-          jarvisInFlightChats.delete(chatId);
-        }
-        return;
-      }
-
-      const groupCfg = isGroup ? vipStore.getGroupConfig(chatId) : null;
-      const shouldReplyWithAi = isGroup
-        ? Boolean(groupCfg?.aiEnabled) && !bannedEntry && !isBotOwnAiEcho
-        : Boolean(cfg.aiEnabled) &&
-          !msg.key.fromMe &&
-          !bannedEntry &&
-          (cfg.mode !== 'self' || isActivePairedUser) &&
-          !isBotOwnAiEcho;
-
-      if (shouldReplyWithAi && body.trim().length > 0 && !isGeminiConfigured()) {
-        const now = Date.now();
-        if (now - lastMissingGeminiWarnAt >= 60_000) {
-          lastMissingGeminiWarnAt = now;
-          logger.warn('ai', `AI auto-reply active in ${chatId} but GEMINI_API_KEY is not configured.`);
-        }
-      }
-
-      if (shouldReplyWithAi && body.trim().length > 0 && isGeminiConfigured()) {
-        if (aiAutoReplyInFlightChats.has(chatId)) {
           return;
         }
-        const now = Date.now();
-        const lastAiAt = aiAutoReplyChatCooldown.get(chatId) || 0;
-        if (now - lastAiAt < 4000) {
-          return;
-        }
-        aiAutoReplyChatCooldown.set(chatId, now);
-        if (aiAutoReplyChatCooldown.size > 400) {
-          const oldest = aiAutoReplyChatCooldown.keys().next().value;
-          if (oldest) aiAutoReplyChatCooldown.delete(oldest);
-        }
 
-        aiAutoReplyInFlightChats.add(chatId);
-        try {
-          const startedAt = Date.now();
-          if (cfg.humanDelayEnabled) {
-            void sock
-              .sendPresenceUpdate(outputMode === 'voice_only' ? 'recording' : 'composing', chatId)
-              .catch(() => {});
-          }
-
-          const quotedMsg = extractQuotedMessage(msg);
-          const quotedText = quotedMsg ? extractBodyText(quotedMsg).trim() : '';
-          let imageBuffer: Buffer | undefined;
-          let imageMimeType: string | undefined;
-
-          if (
-            unwrappedMsg?.imageMessage &&
-            hasValidMediaPayload(unwrappedMsg) &&
-            !isViewOnceMediaMessage(msg.message)
-          ) {
-            try {
-              imageBuffer = await downloadMessageMedia(sock, msg);
-              imageMimeType = unwrappedMsg.imageMessage.mimetype || 'image/jpeg';
-            } catch {
-              // Proceed with text-only prompt if image download fails
-            }
-          } else if (quotedMsg && !isViewOnceMediaMessage(quotedMsg)) {
-            const innerQuoted = unwrapViewOnce(quotedMsg) || quotedMsg;
-            if (innerQuoted?.imageMessage) {
-              try {
-                imageBuffer = await downloadMessageMedia(sock, {
-                  key: msg.key,
-                  message: innerQuoted,
-                });
-                imageMimeType = innerQuoted.imageMessage.mimetype || 'image/jpeg';
-              } catch {
-                // Proceed with text-only prompt if quoted image download fails
-              }
-            }
-          }
-
-          const recentHistory = isGroup ? getRecentChatMessages(chatId, 8) : [];
-          const priorHistory =
-            recentHistory.length > 1
-              ? recentHistory
-                  .slice(0, -1)
-                  .map((m) => `${m.senderName}: ${m.text}`)
-                  .join('\n')
-              : '';
-
-          const replyText = await generateAiChatReply(body, {
-            senderName: msg.pushName || 'Friend',
-            quotedText: quotedText || undefined,
-            recentContext: priorHistory || undefined,
-            imageBuffer,
-            imageMimeType,
-            isGroup,
-            isAutoReply: true,
-          });
-
-          const aiVoicePromise = wantsVoiceOutput
-            ? synthesizeJarvisFemaleVoice(replyText).catch((voiceErr) => {
-                logger.warn('ai', `AI voice synthesis failed: ${(voiceErr as Error).message}`);
-                return null;
-              })
-            : Promise.resolve(null);
-
-          const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
-          const elapsed = Date.now() - startedAt;
-          if (elapsed < targetDelay) {
-            await new Promise((r) => setTimeout(r, targetDelay - elapsed));
-          }
-
-          const mentionCandidate = isGroup
-            ? (!senderJid.endsWith('@g.us') ? senderJid : '') ||
-              senderCandidates.find((c) => c && !c.endsWith('@g.us')) ||
-              (senderNumber ? `${senderNumber}@s.whatsapp.net` : '')
+        const recentHistory = isGroup ? getRecentChatMessages(chatId, 6) : [];
+        const priorHistory =
+          recentHistory.length > 1
+            ? recentHistory
+                .slice(0, -1)
+                .map((m) => `${m.senderName}: ${m.text}`)
+                .join('\n')
             : '';
-          const mentionJid = mentionCandidate ? normalizeBareJid(mentionCandidate) : '';
-          const mentionHandle = mentionJid ? jidUserPart(mentionJid) || senderNumber : '';
-          const escapedHandle = mentionHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const finalReply =
-            isGroup && mentionHandle
-              ? new RegExp(`@${escapedHandle}\\b`).test(replyText)
-                ? replyText
-                : `@${mentionHandle} ${replyText}`
-              : replyText;
 
-          if (wantsTextOutput) {
-            const sent = await sendWithTimeout(
+        const coreReply = await generateJarvisReply(promptClean, {
+          senderName: msg.pushName || 'Friend',
+          quotedText: quotedText || undefined,
+          recentContext: priorHistory || undefined,
+          imageBuffer,
+          imageMimeType,
+          isGroup,
+        });
+
+        const promoReplyText = appendFadiKingPromo(coreReply);
+        const finalText =
+          isGroup && mentionHandle
+            ? new RegExp(`@${escapedHandle}\\b`).test(promoReplyText)
+              ? promoReplyText
+              : `@${mentionHandle} ${promoReplyText}`
+            : promoReplyText;
+
+        const voicePromise = wantsVoiceOutput
+          ? synthesizeJarvisFemaleVoice(coreReply, { includePromo: true }).catch((voiceErr) => {
+              logger.warn('assistant', `Female voice synthesis failed: ${(voiceErr as Error).message}`);
+              return null;
+            })
+          : Promise.resolve(null);
+
+        const targetDelay = getMandatoryPaceDelayMs(cfg.humanDelayMinMs, cfg.humanDelayMaxMs);
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < targetDelay) {
+          await new Promise((r) => setTimeout(r, targetDelay - elapsed));
+        }
+
+        if (wantsTextOutput) {
+          const sentText = await sendWithTimeout(
+            sock,
+            chatId,
+            {
+              text: finalText,
+              ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+            },
+            { quoted: msg }
+          );
+          if (sentText?.key?.id) {
+            rememberAiBotSentMsgId(sentText.key.id);
+          }
+          if (isGroup) {
+            recordChatMessage(chatId, 'bot@assistant', 'Fadi King Assistant', finalText);
+          }
+        }
+
+        if (wantsVoiceOutput) {
+          const voiceNote = await voicePromise;
+          if (voiceNote && voiceNote.buffer.length > 0) {
+            const sentVoice = await pacedSendMessage(
               sock,
               chatId,
               {
-                text: finalReply,
-                ...(isGroup && mentionJid ? { mentions: [mentionJid] } : {}),
+                audio: voiceNote.buffer,
+                mimetype: voiceNote.mimetype,
+                ptt: true,
+                ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
+                ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
               },
               { quoted: msg }
             );
-            if (sent?.key?.id) {
-              rememberAiBotSentMsgId(sent.key.id);
+            if (sentVoice?.key?.id) {
+              markBotGeneratedVoiceMsgId(sentVoice.key.id);
+              rememberAiBotSentMsgId(sentVoice.key.id);
             }
-            if (isGroup) {
-              recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', finalReply);
+            if (!wantsTextOutput && isGroup) {
+              recordChatMessage(chatId, 'bot@assistant', 'Fadi King Assistant', '[Female Voice Reply]');
             }
+            logger.cmd(
+              'assistant',
+              `Replied in ${chatId} (${outputMode}: ${voiceNote.provider} voice ${voiceNote.voiceId})`
+            );
+          } else if (!wantsTextOutput) {
+            logger.warn(
+              'assistant',
+              `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text fallback blocked.`
+            );
+          } else {
+            logger.cmd('assistant', `Replied in ${chatId} (both mode: text delivered, voice unavailable)`);
           }
-
-          if (wantsVoiceOutput) {
-            const voiceNote = await aiVoicePromise;
-            if (voiceNote && voiceNote.buffer.length > 0) {
-              const sentVoice = await pacedSendMessage(
-                sock,
-                chatId,
-                {
-                  audio: voiceNote.buffer,
-                  mimetype: voiceNote.mimetype,
-                  ptt: true,
-                  ...(voiceNote.seconds ? { seconds: voiceNote.seconds } : {}),
-                  ...(voiceNote.waveform ? { waveform: voiceNote.waveform } : {}),
-                },
-                { quoted: msg }
-              );
-              if (sentVoice?.key?.id) {
-                markBotGeneratedVoiceMsgId(sentVoice.key.id);
-                rememberAiBotSentMsgId(sentVoice.key.id);
-              }
-              if (!wantsTextOutput && isGroup) {
-                recordChatMessage(chatId, 'bot@ai', cfg.botName || 'AI', '[Voice Reply]');
-              }
-            } else if (!wantsTextOutput) {
-              logger.warn(
-                'ai',
-                `Voice synthesis produced no audio in ${chatId} under strict voice_only mode; text fallback blocked.`
-              );
-            }
-          }
-
-          if (cfg.humanDelayEnabled) {
-            void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
-          }
-        } catch (aiErr) {
-          logger.error('ai', `AI auto-reply failed: ${(aiErr as Error).message}`);
-          if (isTransportDisconnectError(aiErr)) {
-            onConnectionLost?.(aiErr);
-          }
-        } finally {
-          aiAutoReplyInFlightChats.delete(chatId);
+        } else {
+          logger.cmd('assistant', `Replied in ${chatId} (strict text_only mode)`);
         }
+
+        if (cfg.humanDelayEnabled) {
+          void sock.sendPresenceUpdate('paused', chatId).catch(() => {});
+        }
+      } catch (assistantErr) {
+        logger.error('assistant', `Assistant auto-reply error: ${(assistantErr as Error).message}`);
+        if (isTransportDisconnectError(assistantErr)) {
+          onConnectionLost?.(assistantErr);
+        }
+      } finally {
+        assistantInFlightChats.delete(chatId);
       }
       return;
     }

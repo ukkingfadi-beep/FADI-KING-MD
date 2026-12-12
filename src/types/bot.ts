@@ -29,8 +29,10 @@ export interface AdminAiSettingsView {
   elevenLabsVoiceId: string;
   voiceIdSource: KeyConfigSource;
   jarvisOutputMode: JarvisOutputMode;
+  ibAssistantEnabled: boolean;
   jarvisEnabled: boolean;
   aiEnabled: boolean;
+  groupActivations?: Array<{ groupId: string; aiEnabled: boolean }>;
   dbEngine: 'mongodb+sqlite' | 'postgres+sqlite' | 'sqlite';
   persistentVolumeMounted: boolean;
   railwayApiConfigured: boolean;
@@ -116,6 +118,7 @@ export interface BotConfigView {
   autoForwardIbToOpenGcs: boolean;
   autoReact: boolean;
   aiEnabled: boolean;
+  ibAssistantEnabled?: boolean;
   jarvisEnabled?: boolean;
   jarvisOutputMode?: JarvisOutputMode;
   alwaysOnline?: boolean;

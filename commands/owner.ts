@@ -4,7 +4,15 @@ import { dispatchOpenGcProtectedPost } from '../handlers/group.ts';
 import { anticallStore } from '../utils/anticallStore.ts';
 import { crashGuardStore } from '../utils/crashGuard.ts';
 import { generateAiChatReply, isGeminiConfigured } from '../utils/geminiService.ts';
-import { getJarvisStatusSummary } from '../utils/jarvisService.ts';
+import {
+  appendFadiKingPromo,
+  getJarvisStatusSummary,
+  sanitizePersonaText,
+} from '../utils/jarvisService.ts';
+import {
+  detectAndParseImageIntent,
+  generateCustomVisualPng,
+} from '../utils/aiImageGenerator.ts';
 import {
   extractBodyText,
   extractContextInfo,
@@ -615,19 +623,50 @@ export const ownerCommands: BotCommand[] = [
         return msg;
       }
 
-      if (arg0 === 'global') {
+      if (
+        arg0 === 'text' ||
+        arg0 === 'text_only' ||
+        arg0 === 'voice' ||
+        arg0 === 'voice_only' ||
+        arg0 === 'both'
+      ) {
         if (!ctx.isActivePairedUser) {
-          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}ai global\` can only be executed by the user who has actively paired this bot.`;
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}ai ${arg0}\` can only be executed by the user who has actively paired this bot.`;
+          await ctx.reply(msg);
+          return msg;
+        }
+        const nextMode =
+          arg0 === 'text' || arg0 === 'text_only'
+            ? 'text_only'
+            : arg0 === 'voice' || arg0 === 'voice_only'
+              ? 'voice_only'
+              : 'both';
+        const updated = saveConfig({ jarvisOutputMode: nextMode });
+        const label =
+          updated.jarvisOutputMode === 'text_only'
+            ? 'Text Output Only'
+            : updated.jarvisOutputMode === 'voice_only'
+              ? 'Voice Output Only'
+              : 'Both Text & Voice';
+        const msg = `🎙️ *Fadi King Assistant Output Mode Updated*\n• Output Mode: *${label}* (persisted in database)`;
+        await ctx.reply(msg);
+        return msg;
+      }
+
+      if (arg0 === 'global' || arg0 === 'ib') {
+        if (!ctx.isActivePairedUser) {
+          const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}ai ${arg0}\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
         if (arg1 === 'on' || arg1 === 'off') {
-          saveConfig({ aiEnabled: arg1 === 'on' });
-          const msg = `DM Global AI Auto-Reply turned *${arg1.toUpperCase()}*.`;
+          const enabled = arg1 === 'on';
+          saveConfig({ ibAssistantEnabled: enabled, aiEnabled: enabled });
+          const msg = `🤖 *Fadi King IB Assistant turned ${arg1.toUpperCase()}*\n• Scope: All users in Private IB only (groups remain strictly separate).`;
           await ctx.reply(msg);
           return msg;
         }
-        const msg = `DM Global AI Auto-Reply is *${cfg.aiEnabled ? 'ON' : 'OFF'}*.\nUsage: \`${ctx.prefix}ai global on\` / \`off\``;
+        const msg = `🤖 *Fadi King IB Assistant:* *${cfg.ibAssistantEnabled ? 'ON' : 'OFF'}*\nUsage: \`${ctx.prefix}ai ib on\` / \`off\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -643,22 +682,24 @@ export const ownerCommands: BotCommand[] = [
           vipStore.updateGroupConfig(ctx.chatId, { aiEnabled: enabled });
           const missingKeyNote =
             enabled && !isGeminiConfigured()
-              ? '\n⚠️ _Note: Server GEMINI_API_KEY is not configured yet, so AI replies will stay paused until configured._'
+              ? '\n⚠️ _Note: Server GEMINI_API_KEY is not configured yet, so assistant replies will stay paused until configured._'
               : '';
           const msg = enabled
-            ? `🤖 *Group AI Auto-Reply: ON*\nActive *only in this group*! I will reply conversationally as an AI to incoming messages and mention each sender.\n_(Use \`${ctx.prefix}ai off\` to disable)_${missingKeyNote}`
-            : `🤖 *Group AI Auto-Reply: OFF*\nAutomatic AI replies have been disabled for this group.`;
+            ? `🤖 *Fadi King Group Assistant: ON*\nActive *only in this group*! I will reply politely in Pakistani Urdu and assist members with answers, DPs, logos, and images.\n_(Use \`${ctx.prefix}ai off\` to disable)_${missingKeyNote}`
+            : `🤖 *Fadi King Group Assistant: OFF*\nAutomatic replies have been disabled for this group.`;
           await ctx.reply(msg);
           return msg;
         }
 
         if (!ctx.isActivePairedUser) {
-          const msg = `⛔ Restricted Owner Command: DM \`${ctx.prefix}ai ${arg0}\` can only be executed by the user who has actively paired this bot.`;
+          const msg = `⛔ Restricted Owner Command: IB \`${ctx.prefix}ai ${arg0}\` can only be executed by the user who has actively paired this bot.`;
           await ctx.reply(msg);
           return msg;
         }
-        saveConfig({ aiEnabled: enabled });
-        const msg = `🤖 *DM AI Auto-Replies turned ${arg0.toUpperCase()}* (persisted in database; groups remain separate via \`${ctx.prefix}ai on\` inside each group).`;
+        saveConfig({ ibAssistantEnabled: enabled, aiEnabled: enabled });
+        const msg = enabled
+          ? `🤖 *Fadi King IB Assistant: ON*\nActive *only in Private IB* for all IB users (unactivated groups remain completely silent).`
+          : `🤖 *Fadi King IB Assistant: OFF*\nAutomatic replies in Private IB are now paused.`;
         await ctx.reply(msg);
         return msg;
       }
@@ -669,11 +710,11 @@ export const ownerCommands: BotCommand[] = [
       if ((!ctx.text.trim() || arg0 === 'status') && !quotedMsg) {
         if (ctx.isGroup) {
           const groupCfg = vipStore.getGroupConfig(ctx.chatId);
-          const msg = `🤖 *Group AI Auto-Reply:* *${groupCfg.aiEnabled ? 'ON' : 'OFF'}* (sirf is group ke liye)\n• On karein: \`${ctx.prefix}ai on\`\n• Off karein: \`${ctx.prefix}ai off\`\n• Direct sawal: \`${ctx.prefix}ai <question>\``;
+          const msg = `🤖 *Fadi King Group Assistant:* *${groupCfg.aiEnabled ? 'ON' : 'OFF'}* (sirf is group ke liye)\n• On karein: \`${ctx.prefix}ai on\`\n• Off karein: \`${ctx.prefix}ai off\`\n• Direct sawal: \`${ctx.prefix}ai <question>\``;
           await ctx.reply(msg);
           return msg;
         }
-        const msg = `🤖 *DM AI Assistant:* *${cfg.aiEnabled ? 'ON' : 'OFF'}*\n• On/Off: \`${ctx.prefix}ai on\` / \`${ctx.prefix}ai off\`\n• Direct sawal: \`${ctx.prefix}ai <question>\``;
+        const msg = `🤖 *Fadi King IB Assistant:* *${cfg.ibAssistantEnabled ? 'ON' : 'OFF'}*\n• On/Off: \`${ctx.prefix}ai on\` / \`${ctx.prefix}ai off\`\n• Direct sawal: \`${ctx.prefix}ai <question>\``;
         await ctx.reply(msg);
         return msg;
       }
@@ -696,16 +737,42 @@ export const ownerCommands: BotCommand[] = [
       }
 
       try {
-        const answer = await generateAiChatReply(ctx.text.trim(), {
+        const cleanQuery = ctx.text.trim();
+        const imageIntent = cleanQuery ? await detectAndParseImageIntent(cleanQuery) : null;
+        if (imageIntent?.shouldGenerate) {
+          const pngBuffer = await generateCustomVisualPng({
+            kind: imageIntent.kind,
+            userPrompt: cleanQuery,
+            visualPrompt: imageIntent.visualPrompt,
+            titleText: imageIntent.titleText,
+            subtitleText: imageIntent.subtitleText,
+            primaryColor: imageIntent.primaryColor,
+            accentColor: imageIntent.accentColor,
+          });
+          const caption = appendFadiKingPromo(imageIntent.urduIntro);
+          if (ctx.sock && !ctx.isSimulated) {
+            await ctx.sock.sendMessage(
+              ctx.chatId,
+              { image: pngBuffer, caption },
+              { quoted: ctx.msg ?? undefined }
+            );
+          } else {
+            await ctx.reply(caption);
+          }
+          return caption;
+        }
+
+        const rawAnswer = await generateAiChatReply(cleanQuery, {
           senderName: ctx.pushName,
           quotedText: quotedText || undefined,
           imageBuffer,
           imageMimeType,
         });
-        await ctx.reply(answer);
-        return answer;
+        const finalAnswer = appendFadiKingPromo(sanitizePersonaText(rawAnswer));
+        await ctx.reply(finalAnswer);
+        return finalAnswer;
       } catch (err) {
-        const msg = `AI Error: ${(err as Error).message}`;
+        const msg = `Assistant Error: ${(err as Error).message}`;
         await ctx.reply(msg);
         return msg;
       }
@@ -1265,15 +1332,15 @@ export const ownerCommands: BotCommand[] = [
     },
   },
   {
-    name: 'jarvis',
-    aliases: ['jarvisai', 'femaleai'],
+    name: 'fadiassistant',
+    aliases: ['jarvis', 'jarvisai', 'femaleai'],
     category: 'owner',
     ownerOnly: true,
-    description: 'Jarvis Female AI (Pakistani Urdu text + real female voice note on every incoming message) ko ON/OFF kare',
-    usage: 'jarvis <on|off|text|voice|both|status>',
+    description: 'Fadi King Digital Assistant (Pakistani Urdu text + female voice) ko sirf current group ya IB mein ON/OFF kare',
+    usage: 'ai <on|off|text|voice|both|status>',
     execute: async (ctx) => {
       if (!ctx.isActivePairedUser) {
-        const msg = `⛔ Restricted Owner Command: \`${ctx.prefix}jarvis\` can only be executed by the user who has actively paired this bot.`;
+        const msg = `⛔ Restricted Owner Command: This assistant command can only be executed by the user who has actively paired this bot.`;
         await ctx.reply(msg);
         return msg;
       }
@@ -1309,42 +1376,65 @@ export const ownerCommands: BotCommand[] = [
 
       if (requestedMode) {
         const updated = saveConfig({ jarvisOutputMode: requestedMode });
-        logger.info('jarvis', `Jarvis Output Mode set to ${requestedMode} by +${ctx.senderNumber || 'owner'}`);
-        const msg = `🎙️ *Jarvis Output Mode Updated*\n• Output Mode: *${formatModeLabel(updated.jarvisOutputMode)}* (persisted in database)`;
+        logger.info('assistant', `Fadi King Digital Assistant Output Mode set to ${requestedMode} by +${ctx.senderNumber || 'owner'}`);
+        const msg = `🎙️ *Fadi King Assistant Output Mode Updated*\n• Output Mode: *${formatModeLabel(updated.jarvisOutputMode)}* (persisted in database)`;
         await ctx.reply(msg);
         return msg;
       }
 
       if (arg === 'on' || arg === 'off') {
         const enabled = arg === 'on';
-        const updated = saveConfig({ jarvisEnabled: enabled });
-        logger.info('jarvis', `Jarvis Female AI turned ${enabled ? 'ON' : 'OFF'} by +${ctx.senderNumber || 'owner'}`);
+        if (ctx.isGroup) {
+          vipStore.updateGroupConfig(ctx.chatId, { aiEnabled: enabled });
+          logger.info('assistant', `Fadi King Group Assistant turned ${enabled ? 'ON' : 'OFF'} for ${ctx.chatId}`);
+          const msg = enabled
+            ? [
+                `🎙️ *Fadi King Digital Assistant turned ON (This Group Only)*`,
+                `• Scope: Strictly active in this group only (other groups & IB stay unaffected)`,
+                `• Language: Polite Pakistani Urdu + Custom DP/Logo/Image generation`,
+                `• Output Mode: *${formatModeLabel(cfg.jarvisOutputMode)}*`,
+                `• Engine: ${summary.geminiReady ? 'Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
+                `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Female Voice Fallback Ready' : '⚠️ Missing Voice API Key'}`,
+              ].join('\n')
+            : `🎙️ *Fadi King Digital Assistant turned OFF*\nAutomatic replies are now paused for this group.`;
+          await ctx.reply(msg);
+          return msg;
+        }
+
+        const updated = saveConfig({
+          ibAssistantEnabled: enabled,
+          aiEnabled: enabled,
+          jarvisEnabled: false,
+        });
+        logger.info('assistant', `Fadi King IB Assistant turned ${enabled ? 'ON' : 'OFF'} by +${ctx.senderNumber || 'owner'}`);
         const msg = enabled
           ? [
-              `🎙️ *Jarvis Female AI turned ON*`,
-              `• Trigger: Every incoming message in groups & chats (ignores bot echoes & dot commands)`,
-              `• Language: Pakistani Urdu (Roman Urdu / Urdu script)`,
+              `🎙️ *Fadi King Digital Assistant turned ON (IB Only)*`,
+              `• Scope: Responds to all users in Private IB only (groups remain separate)`,
+              `• Language: Polite Pakistani Urdu + Custom DP/Logo/Image generation`,
               `• Output Mode: *${formatModeLabel(updated.jarvisOutputMode)}*`,
-              `• Text Engine: ${summary.geminiReady ? 'Gemini AI Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
-              `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Gemini Female Voice Fallback' : '⚠️ Missing Voice API Key'}`,
+              `• Engine: ${summary.geminiReady ? 'Ready' : '⚠️ Missing GEMINI_API_KEY'}`,
+              `• Female Voice: ${summary.elevenLabsReady ? `ElevenLabs Ready (\`${summary.voiceId}\`)` : summary.geminiReady ? 'Female Voice Fallback Ready' : '⚠️ Missing Voice API Key'}`,
             ].join('\n')
-          : `🎙️ *Jarvis Female AI turned OFF*\nJarvis auto-replies and female voice notes are now paused (persisted in database).`;
+          : `🎙️ *Fadi King Digital Assistant turned OFF (IB)*\nPrivate IB auto-replies and voice notes are now paused.`;
         await ctx.reply(msg);
         return msg;
       }
 
+      const groupCfg = ctx.isGroup ? vipStore.getGroupConfig(ctx.chatId) : null;
+      const scopeStatus = ctx.isGroup ? Boolean(groupCfg?.aiEnabled) : Boolean(cfg.ibAssistantEnabled);
       const msg = [
-        `🎙️ *Jarvis Female AI (Pakistani Urdu)*`,
-        `• Status: *${cfg.jarvisEnabled ? 'ON' : 'OFF'}*`,
+        `🎙️ *Fadi King Digital Assistant (Pakistani Urdu)*`,
+        `• ${ctx.isGroup ? 'This Group Status' : 'Private IB Status'}: *${scopeStatus ? 'ON' : 'OFF'}*`,
         `• Output Mode: *${formatModeLabel(cfg.jarvisOutputMode)}*`,
-        `• Trigger: Every incoming message (no @mention required)`,
-        `• Gemini AI Key: ${summary.geminiReady ? `✅ Configured (\`${summary.geminiPreview}\`)` : '❌ Not Set'}`,
-        `• ElevenLabs Key: ${summary.elevenLabsReady ? `✅ Configured (\`${summary.elevenLabsPreview}\`)` : '❌ Not Set (Gemini TTS fallback)'}`,
+        `• Scope Control: Replies ONLY in activated IB or specifically activated groups`,
+        `• Gemini Key: ${summary.geminiReady ? `✅ Configured (\`${summary.geminiPreview}\`)` : '❌ Not Set'}`,
+        `• ElevenLabs Key: ${summary.elevenLabsReady ? `✅ Configured (\`${summary.elevenLabsPreview}\`)` : '❌ Not Set (Female TTS fallback)'}`,
         `• Female Voice ID: \`${summary.voiceId}\``,
         '',
         `Usage:`,
-        `• \`${ctx.prefix}jarvis on\` / \`off\` — Enable or disable Jarvis`,
-        `• \`${ctx.prefix}jarvis text\` / \`voice\` / \`both\` — Set strict output mode`,
+        `• \`${ctx.prefix}ai on\` / \`off\` — Activate or deactivate in current ${ctx.isGroup ? 'group' : 'IB'}`,
+        `• \`${ctx.prefix}ai text\` / \`voice\` / \`both\` — Set strict output mode via Admin Panel or WhatsApp`,
       ].join('\n');
       await ctx.reply(msg);
       return msg;

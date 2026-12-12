@@ -110,6 +110,7 @@ const SOURCE_FILES = [
   'utils/reminderStore.ts',
   'utils/geminiService.ts',
   'utils/jarvisService.ts',
+  'utils/aiImageGenerator.ts',
   'utils/voiceChanger.ts',
   'utils/db.ts',
   'utils/mongoAuthState.ts',
@@ -501,6 +502,10 @@ async function startServer(): Promise<void> {
     const summary = getJarvisStatusSummary();
     const dbStatus = getDatabaseStatus();
     const runtimeKeys = vipStore.getRuntimeApiKeys();
+    const groupActivations = vipStore.listGroupConfigs().map((g) => ({
+      groupId: g.groupId,
+      aiEnabled: Boolean(g.aiEnabled),
+    }));
     return {
       geminiConfigured: summary.geminiReady,
       geminiPreview: summary.geminiPreview,
@@ -511,8 +516,10 @@ async function startServer(): Promise<void> {
       elevenLabsVoiceId: summary.voiceId || DEFAULT_JARVIS_FEMALE_VOICE_ID,
       voiceIdSource: summary.voiceIdSource,
       jarvisOutputMode: cfg.jarvisOutputMode || 'both',
+      ibAssistantEnabled: Boolean(cfg.ibAssistantEnabled),
       jarvisEnabled: Boolean(cfg.jarvisEnabled),
       aiEnabled: Boolean(cfg.aiEnabled),
+      groupActivations,
       dbEngine: dbStatus.engine,
       persistentVolumeMounted: dbStatus.persistentVolumeMounted,
       railwayApiConfigured: Boolean(
@@ -628,6 +635,7 @@ async function startServer(): Promise<void> {
         autoForwardIbToOpenGcs: cfg.autoForwardIbToOpenGcs,
         autoReact: cfg.autoReact,
         aiEnabled: cfg.aiEnabled,
+        ibAssistantEnabled: cfg.ibAssistantEnabled,
         jarvisEnabled: cfg.jarvisEnabled,
         jarvisOutputMode: cfg.jarvisOutputMode || 'both',
         alwaysOnline: cfg.alwaysOnline,
@@ -744,11 +752,16 @@ async function startServer(): Promise<void> {
         prevCfg.jarvisOutputMode
       );
     }
+    if (typeof body.ibAssistantEnabled === 'boolean') {
+      cfgPatch.ibAssistantEnabled = body.ibAssistantEnabled;
+      cfgPatch.aiEnabled = body.ibAssistantEnabled;
+    }
     if (typeof body.jarvisEnabled === 'boolean') {
       cfgPatch.jarvisEnabled = body.jarvisEnabled;
     }
-    if (typeof body.aiEnabled === 'boolean') {
+    if (typeof body.aiEnabled === 'boolean' && body.ibAssistantEnabled === undefined) {
       cfgPatch.aiEnabled = body.aiEnabled;
+      cfgPatch.ibAssistantEnabled = body.aiEnabled;
     }
 
     const updatedConfig = Object.keys(cfgPatch).length > 0 ? saveConfig(cfgPatch) : loadConfig();
@@ -768,6 +781,9 @@ async function startServer(): Promise<void> {
     if (cfgPatch.jarvisOutputMode !== undefined) {
       railwayVars.JARVIS_OUTPUT_MODE = updatedConfig.jarvisOutputMode;
     }
+    if (cfgPatch.ibAssistantEnabled !== undefined) {
+      railwayVars.IB_ASSISTANT_ENABLED = String(updatedConfig.ibAssistantEnabled);
+    }
     if (cfgPatch.jarvisEnabled !== undefined) {
       railwayVars.JARVIS_ENABLED = String(updatedConfig.jarvisEnabled);
     }
@@ -780,7 +796,7 @@ async function startServer(): Promise<void> {
     const aiSettings = buildAdminAiSettingsPayload();
     logger.info(
       'aiSettings',
-      `Admin updated AI configuration (outputMode=${aiSettings.jarvisOutputMode}, jarvis=${aiSettings.jarvisEnabled}, ai=${aiSettings.aiEnabled}, gemini=${aiSettings.geminiSource}, elevenLabs=${aiSettings.elevenLabsSource}, voiceId=${aiSettings.elevenLabsVoiceId})`
+      `Admin updated AI configuration (outputMode=${aiSettings.jarvisOutputMode}, ib=${aiSettings.ibAssistantEnabled}, gemini=${aiSettings.geminiSource}, elevenLabs=${aiSettings.elevenLabsSource}, voiceId=${aiSettings.elevenLabsVoiceId})`
     );
 
     return res.json({
@@ -943,7 +959,18 @@ async function startServer(): Promise<void> {
           ? body.autoForwardIbToOpenGcs
           : undefined,
       autoReact: typeof body.autoReact === 'boolean' ? body.autoReact : undefined,
-      aiEnabled: typeof body.aiEnabled === 'boolean' ? body.aiEnabled : undefined,
+      aiEnabled:
+        typeof body.aiEnabled === 'boolean'
+          ? body.aiEnabled
+          : typeof body.ibAssistantEnabled === 'boolean'
+            ? body.ibAssistantEnabled
+            : undefined,
+      ibAssistantEnabled:
+        typeof body.ibAssistantEnabled === 'boolean'
+          ? body.ibAssistantEnabled
+          : typeof body.aiEnabled === 'boolean'
+            ? body.aiEnabled
+            : undefined,
       jarvisEnabled: typeof body.jarvisEnabled === 'boolean' ? body.jarvisEnabled : undefined,
       jarvisOutputMode:
         body.jarvisOutputMode !== undefined

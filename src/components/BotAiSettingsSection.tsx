@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Bot,
   CheckCircle2,
   Database,
@@ -8,16 +9,19 @@ import {
   KeyRound,
   MessageSquareText,
   Mic,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  ShieldCheck,
   Sparkles,
+  Users,
   Volume2,
-  AlertTriangle,
 } from 'lucide-react';
 import type {
   AdminAiSettingsView,
   BotConfigView,
+  GroupConfig,
   JarvisOutputMode,
   KeyConfigSource,
 } from '../types/bot';
@@ -25,6 +29,7 @@ import type {
 interface BotAiSettingsSectionProps {
   adminToken: string;
   config: BotConfigView | null;
+  groups?: GroupConfig[];
   onRefresh: () => Promise<void>;
   onConfigSynced?: (cfg: Partial<BotConfigView>) => void;
 }
@@ -38,19 +43,22 @@ const OUTPUT_MODE_OPTIONS: Array<{
   {
     mode: 'text_only',
     title: 'Enable Text Output Only',
-    subtitle: 'Replies in natural conversational text only. ElevenLabs voice synthesis is skipped.',
+    subtitle:
+      'Replies in natural Pakistani Urdu text with Fadi King promotional closing. Voice synthesis is skipped.',
     badge: 'TEXT ONLY',
   },
   {
     mode: 'voice_only',
     title: 'Enable Voice Output Only',
-    subtitle: 'Sends female WhatsApp voice notes (PTT) only. Strictly blocks text replies and text fallbacks.',
+    subtitle:
+      'Sends female Pakistani Urdu WhatsApp voice notes (PTT) only. Strictly blocks text replies and text fallbacks.',
     badge: 'VOICE ONLY',
   },
   {
     mode: 'both',
     title: 'Enable Both Text & Voice',
-    subtitle: 'Sends a conversational text reply together with a female WhatsApp voice note.',
+    subtitle:
+      'Sends polite Pakistani Urdu text replies together with a female WhatsApp voice note and Fadi King closing promo.',
     badge: 'TEXT + VOICE',
   },
 ];
@@ -71,6 +79,7 @@ function formatSourceLabel(source: KeyConfigSource): string {
 export function BotAiSettingsSection({
   adminToken,
   config,
+  groups = [],
   onRefresh,
   onConfigSynced,
 }: BotAiSettingsSectionProps) {
@@ -78,7 +87,9 @@ export function BotAiSettingsSection({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [togglingMode, setTogglingMode] = useState<JarvisOutputMode | null>(null);
-  const [togglingEngine, setTogglingEngine] = useState<'jarvis' | 'ai' | null>(null);
+  const [togglingIb, setTogglingIb] = useState(false);
+  const [togglingGroupId, setTogglingGroupId] = useState<string | null>(null);
+  const [newGroupJid, setNewGroupJid] = useState('');
 
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [elevenLabsApiKey, setElevenLabsApiKey] = useState('');
@@ -111,17 +122,17 @@ export function BotAiSettingsSection({
     void loadSettings();
   }, [loadSettings]);
 
-  // Keep enabled flags aligned if updated via WhatsApp commands (.jarvis / .ai / .setkey)
+  // Keep enabled flags aligned if updated via WhatsApp commands (.ai on/off)
   useEffect(() => {
     if (!config) return;
     setSettings((prev) => {
       if (!prev) return prev;
       const nextMode = config.jarvisOutputMode ?? prev.jarvisOutputMode;
-      const nextJarvis = config.jarvisEnabled ?? prev.jarvisEnabled;
+      const nextIb = config.ibAssistantEnabled ?? prev.ibAssistantEnabled;
       const nextAi = config.aiEnabled ?? prev.aiEnabled;
       if (
         nextMode === prev.jarvisOutputMode &&
-        nextJarvis === prev.jarvisEnabled &&
+        nextIb === prev.ibAssistantEnabled &&
         nextAi === prev.aiEnabled
       ) {
         return prev;
@@ -129,7 +140,7 @@ export function BotAiSettingsSection({
       return {
         ...prev,
         jarvisOutputMode: nextMode,
-        jarvisEnabled: nextJarvis,
+        ibAssistantEnabled: nextIb,
         aiEnabled: nextAi,
       };
     });
@@ -153,7 +164,7 @@ export function BotAiSettingsSection({
       if (!res.ok || !data.ok) {
         setFeedback({
           type: 'err',
-          text: data.error || 'Failed to save AI configuration.',
+          text: data.error || 'Failed to save assistant configuration.',
         });
         return false;
       }
@@ -167,9 +178,7 @@ export function BotAiSettingsSection({
         onConfigSynced(data.config);
       }
 
-      const railwayNote = data.railwaySynced
-        ? ' Synced with Railway variables.'
-        : '';
+      const railwayNote = data.railwaySynced ? ' Synced with Railway variables.' : '';
       setFeedback({
         type: 'ok',
         text: `${successMessage}${railwayNote}`,
@@ -179,7 +188,7 @@ export function BotAiSettingsSection({
     } catch {
       setFeedback({
         type: 'err',
-        text: 'Network error while saving AI configuration.',
+        text: 'Network error while saving assistant configuration.',
       });
       return false;
     }
@@ -191,8 +200,8 @@ export function BotAiSettingsSection({
     try {
       const payload: Record<string, unknown> = {
         jarvisOutputMode: settings?.jarvisOutputMode || config?.jarvisOutputMode || 'both',
-        jarvisEnabled: settings?.jarvisEnabled ?? Boolean(config?.jarvisEnabled),
-        aiEnabled: settings?.aiEnabled ?? Boolean(config?.aiEnabled),
+        ibAssistantEnabled:
+          settings?.ibAssistantEnabled ?? Boolean(config?.ibAssistantEnabled),
       };
 
       if (geminiApiKey.trim()) {
@@ -207,7 +216,7 @@ export function BotAiSettingsSection({
 
       const ok = await applySettingsPayload(
         payload,
-        'API keys, Voice ID & AI settings saved and applied immediately across the bot.'
+        'API keys, Voice ID & Fadi King Digital Assistant settings saved and applied immediately.'
       );
       if (ok) {
         setGeminiApiKey('');
@@ -247,25 +256,73 @@ export function BotAiSettingsSection({
     }
   }
 
-  async function handleToggleEngine(engine: 'jarvis' | 'ai', nextValue: boolean) {
-    setTogglingEngine(engine);
+  async function handleToggleIbScope(nextValue: boolean) {
+    setTogglingIb(true);
     try {
-      const payload =
-        engine === 'jarvis' ? { jarvisEnabled: nextValue } : { aiEnabled: nextValue };
-      const label = engine === 'jarvis' ? 'Jarvis Female AI' : 'DM AI Assistant';
       await applySettingsPayload(
-        payload,
-        `${label} turned ${nextValue ? 'ON' : 'OFF'} and saved persistently.`
+        { ibAssistantEnabled: nextValue },
+        `Private IB Assistant turned ${nextValue ? 'ON (responds to all users in IB)' : 'OFF (silently drops IB chats)'}.`
       );
     } finally {
-      setTogglingEngine(null);
+      setTogglingIb(false);
     }
+  }
+
+  async function handleToggleGroupActivation(groupId: string, nextValue: boolean) {
+    const cleanId = groupId.trim();
+    if (!cleanId) return;
+    setTogglingGroupId(cleanId);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/groups/${encodeURIComponent(cleanId)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ aiEnabled: nextValue }),
+      });
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: `Failed to update group ${cleanId}.` });
+        return;
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Group ${cleanId} assistant turned ${nextValue ? 'ON' : 'OFF'} (other groups remain untouched).`,
+      });
+      await Promise.all([loadSettings(), onRefresh()]);
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while updating group activation.' });
+    } finally {
+      setTogglingGroupId(null);
+    }
+  }
+
+  async function handleActivateCustomGroup() {
+    const raw = newGroupJid.trim();
+    if (!raw) return;
+    const normalized = raw.includes('@') ? raw : `${raw}@g.us`;
+    await handleToggleGroupActivation(normalized, true);
+    setNewGroupJid('');
   }
 
   const activeMode: JarvisOutputMode =
     settings?.jarvisOutputMode || config?.jarvisOutputMode || 'both';
-  const jarvisActive = settings?.jarvisEnabled ?? Boolean(config?.jarvisEnabled);
-  const aiActive = settings?.aiEnabled ?? Boolean(config?.aiEnabled);
+  const ibActive = settings?.ibAssistantEnabled ?? Boolean(config?.ibAssistantEnabled);
+
+  const mergedGroupActivations = (() => {
+    const map = new Map<string, boolean>();
+    for (const g of groups) {
+      map.set(g.groupId, Boolean(g.aiEnabled));
+    }
+    for (const g of settings?.groupActivations || []) {
+      map.set(g.groupId, Boolean(g.aiEnabled));
+    }
+    return Array.from(map.entries()).map(([groupId, aiEnabled]) => ({
+      groupId,
+      aiEnabled,
+    }));
+  })();
 
   return (
     <section className="glass-surface rounded-2xl p-6 space-y-6">
@@ -277,13 +334,14 @@ export function BotAiSettingsSection({
           </div>
           <div>
             <h2 className="text-lg font-semibold text-white">
-              Bot Configuration &amp; AI Settings
+              Fadi King Digital Assistant &amp; AI Settings
             </h2>
             <p className="text-xs text-[#9E97C2] mt-0.5 max-w-2xl">
-              Configure <span className="font-mono text-[#D5D0ED]">GEMINI_API_KEY</span>,{' '}
+              Manage <span className="font-mono text-[#D5D0ED]">GEMINI_API_KEY</span>,{' '}
               <span className="font-mono text-[#D5D0ED]">ELEVENLABS_API_KEY</span>,{' '}
-              <span className="font-mono text-[#D5D0ED]">ELEVENLABS_VOICE_ID</span>, and strict text/voice output rules directly from the Admin Panel—no manual WhatsApp{' '}
-              <span className="font-mono text-white">.setkey</span> commands required.
+              <span className="font-mono text-[#D5D0ED]">ELEVENLABS_VOICE_ID</span>, strict
+              text/voice output modes, and chat/group activation scope directly from the Admin
+              Panel.
             </p>
           </div>
         </div>
@@ -308,6 +366,27 @@ export function BotAiSettingsSection({
         </div>
       </div>
 
+      {/* Identity, Language & Automated Brand Promotion Summary */}
+      <div className="rounded-xl bg-[#0A0714]/85 border border-emerald-500/25 p-4 flex flex-wrap items-start justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="text-xs font-semibold text-white">
+              Official Fadi King Persona · Pakistani Urdu · DP/Logo/Image Creator · Auto-Promo Active
+            </div>
+            <p className="text-[11px] text-[#B8B2D8] leading-relaxed max-w-3xl">
+              Strictly identifies as the official digital assistant created and developed by Fadi
+              King, speaks in polite Pakistani Urdu (text &amp; female voice), generates requested
+              DPs, logos, and images, and automatically appends Fadi King&apos;s official store,
+              safe MD bot, and WhatsApp developer contact at the end of every resolved interaction.
+            </p>
+          </div>
+        </div>
+        <span className="text-[10px] font-mono px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+          STRICT FILTERING ON
+        </span>
+      </div>
+
       {/* Output Mode Controls (Strict Mutually-Exclusive Toggles) */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -324,7 +403,7 @@ export function BotAiSettingsSection({
 
         <div
           role="radiogroup"
-          aria-label="AI Output Mode"
+          aria-label="Assistant Output Mode"
           className="grid grid-cols-1 md:grid-cols-3 gap-3"
         >
           {OUTPUT_MODE_OPTIONS.map((opt) => {
@@ -384,68 +463,110 @@ export function BotAiSettingsSection({
           })}
         </div>
 
-        {/* Engine ON/OFF Toggles */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-          <div className="flex items-center justify-between gap-3 rounded-xl bg-[#0A0714]/80 border border-white/[0.08] px-4 py-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Bot className="w-4 h-4 text-[#A78BFA] shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">
-                  Jarvis Female AI (All Chats)
-                </div>
-                <div className="text-[11px] text-[#9E97C2] truncate">
-                  Pakistani Urdu &amp; English conversational AI
+        {/* Strict Chat Activation & Scope Control */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+          {/* Private IB Scope Toggle */}
+          <div className="rounded-xl bg-[#0A0714]/80 border border-white/[0.08] p-4 flex flex-col justify-between gap-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Bot className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white">
+                    Private IB Activation (All Direct Messages)
+                  </div>
+                  <p className="text-[11px] text-[#9E97C2] mt-0.5 leading-relaxed">
+                    When turned ON, responds to all users in Private IB. When OFF, all IB chats are
+                    silently ignored. Unactivated groups never reply regardless of IB state.
+                  </p>
                 </div>
               </div>
+              <button
+                type="button"
+                aria-pressed={ibActive}
+                disabled={togglingIb || saving}
+                onClick={() => void handleToggleIbScope(!ibActive)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                  ibActive
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    : 'bg-white/[0.07] hover:bg-white/[0.12] text-[#C4BFE0]'
+                }`}
+              >
+                {togglingIb ? 'Updating...' : ibActive ? 'IB Active (ON)' : 'IB Silent (OFF)'}
+              </button>
             </div>
-            <button
-              type="button"
-              aria-pressed={jarvisActive}
-              disabled={togglingEngine === 'jarvis' || saving}
-              onClick={() => void handleToggleEngine('jarvis', !jarvisActive)}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
-                jarvisActive
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  : 'bg-white/[0.07] hover:bg-white/[0.12] text-[#C4BFE0]'
-              }`}
-            >
-              {togglingEngine === 'jarvis'
-                ? 'Updating...'
-                : jarvisActive
-                  ? 'Turned ON'
-                  : 'Turned OFF'}
-            </button>
+            <div className="text-[11px] text-[#8B84AD] font-mono">
+              WhatsApp Owner Toggle: .ai on / .ai off inside IB
+            </div>
           </div>
 
-          <div className="flex items-center justify-between gap-3 rounded-xl bg-[#0A0714]/80 border border-white/[0.08] px-4 py-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <MessageSquareText className="w-4 h-4 text-[#A78BFA] shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">
-                  Standard DM AI Auto-Reply
-                </div>
-                <div className="text-[11px] text-[#9E97C2] truncate">
-                  Auto-replies in direct messages when Jarvis is off
-                </div>
+          {/* Group-by-Group Activation Controls */}
+          <div className="rounded-xl bg-[#0A0714]/80 border border-white/[0.08] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-[#A78BFA] shrink-0" />
+                <span className="text-xs font-semibold text-white">
+                  Group-by-Group Activation (Strict Scope)
+                </span>
               </div>
+              <span className="text-[10px] font-mono text-[#9E97C2]">
+                {mergedGroupActivations.filter((g) => g.aiEnabled).length} Active
+              </span>
             </div>
-            <button
-              type="button"
-              aria-pressed={aiActive}
-              disabled={togglingEngine === 'ai' || saving}
-              onClick={() => void handleToggleEngine('ai', !aiActive)}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
-                aiActive
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  : 'bg-white/[0.07] hover:bg-white/[0.12] text-[#C4BFE0]'
-              }`}
-            >
-              {togglingEngine === 'ai'
-                ? 'Updating...'
-                : aiActive
-                  ? 'Turned ON'
-                  : 'Turned OFF'}
-            </button>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newGroupJid}
+                onChange={(e) => setNewGroupJid(e.target.value)}
+                placeholder="Activate Group JID (e.g. 120363...@g.us)"
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#06040E] border border-white/[0.1] text-xs font-mono text-white placeholder:text-[#5F5882] focus:outline-none focus:border-[#8B5CF6]"
+              />
+              <button
+                type="button"
+                disabled={!newGroupJid.trim() || Boolean(togglingGroupId)}
+                onClick={() => void handleActivateCustomGroup()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Activate</span>
+              </button>
+            </div>
+
+            {mergedGroupActivations.length === 0 ? (
+              <p className="text-[11px] text-[#8B84AD]">
+                No groups registered yet. Send <span className="font-mono text-[#D5D0ED]">.ai on</span>{' '}
+                inside a specific WhatsApp group or paste its JID above.
+              </p>
+            ) : (
+              <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1">
+                {mergedGroupActivations.map((g) => (
+                  <div
+                    key={g.groupId}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-[#06040E]/90 border border-white/[0.06] px-2.5 py-1.5"
+                  >
+                    <span className="text-[11px] font-mono text-[#D5D0ED] truncate">
+                      {g.groupId}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={togglingGroupId === g.groupId}
+                      onClick={() => void handleToggleGroupActivation(g.groupId, !g.aiEnabled)}
+                      className={`px-2.5 py-1 rounded-md text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                        g.aiEnabled
+                          ? 'bg-emerald-600/80 hover:bg-emerald-500 text-white'
+                          : 'bg-white/[0.07] hover:bg-white/[0.12] text-[#9E97C2]'
+                      }`}
+                    >
+                      {togglingGroupId === g.groupId
+                        ? '...'
+                        : g.aiEnabled
+                          ? 'Active (ON)'
+                          : 'Ignored (OFF)'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -657,7 +778,7 @@ export function BotAiSettingsSection({
 
           <button
             type="submit"
-            disabled={saving || Boolean(togglingMode) || Boolean(togglingEngine)}
+            disabled={saving || Boolean(togglingMode) || togglingIb}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#7C3AED] hover:from-[#9D74F7] hover:to-[#8B5CF6] text-sm font-semibold text-white transition-all whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <Save className="w-4 h-4" />

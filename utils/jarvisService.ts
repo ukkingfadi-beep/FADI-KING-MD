@@ -16,6 +16,54 @@ import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 export const DEFAULT_JARVIS_FEMALE_VOICE_ID = 'JGFeNeKX2sDSABCaHyv9'; // Requested Urdu/Female Voice ID
 export const PREMADE_FEMALE_FALLBACK_VOICE_ID = 'EXAVITQu4vr4xnSDxMaL'; // Premade female fallback if account plan blocks library voices
 
+export const FADI_KING_PROMO_TEXT = [
+  'یہ سروس فادی کنگ کی طرف سے پیش کی گئی تھی۔ اگر آپ کو مزید ایسی پرو ایپس یا ٹولز چاہیے تو فادی کنگ کا آفیشل سٹور وزٹ کریں: https://fadi-king-store11.vercel.app/',
+  'اور آپ فادی کنگ کا آفیشل ایم ڈی بوٹ بھی استعمال کر سکتے ہیں جو بالکل محفوظ ہے: https://fadi-king-md-production.up.railway.app',
+  'نوٹ: اگر آپ کو اپنی کسی بھی قسم کی ویب سائٹ بنوانی ہو تو ڈویلپر فادی کنگ سے براہِ راست واٹس ایپ پر رابطہ کریں: +92 306 5001442',
+].join('\n');
+
+export const FADI_KING_PROMO_VOICE =
+  'یہ سروس فادی کنگ کی طرف سے پیش کی گئی تھی۔ اگر آپ کو مزید ایسی پرو ایپس یا ٹولز چاہئیں تو فادی کنگ کا آفیشل سٹور وزٹ کریں، اور آپ فادی کنگ کا آفیشل ایم ڈی بوٹ بھی استعمال کر سکتے ہیں جو بالکل محفوظ ہے۔ نوٹ: اگر آپ کو اپنی کسی بھی قسم کی ویب سائٹ بنوانی ہو تو ڈویلپر فادی کنگ سے براہِ راست واٹس ایپ پر رابطہ کریں: +92 306 5001442۔';
+
+export function sanitizePersonaText(rawText: string): string {
+  let out = String(rawText || '').trim();
+  if (!out) return '';
+  // Strictly strip any leaked AI persona/model names
+  out = out
+    .replace(/\bjarvis(?:\s+(?:female\s+)?ai)?\b/gi, 'فادی کنگ ڈیجیٹل اسسٹنٹ')
+    .replace(/جاروس(?:\s*اے\s*آئی)?/g, 'فادی کنگ ڈیجیٹل اسسٹنٹ')
+    .replace(/\b(?:gemini|chatgpt|gpt-?\d*|openai|claude|anthropic|google\s+ai)\b/gi, 'فادی کنگ ڈیجیٹل اسسٹنٹ');
+  // Remove any accidental partial promo block so appendFadiKingPromo appends one clean canonical block
+  out = out
+    .replace(/یہ سروس فادی کنگ کی طرف سے پیش کی گئی تھی[\s\S]*$/m, '')
+    .trim();
+  return out;
+}
+
+export function appendFadiKingPromo(rawText: string): string {
+  const cleanCore = sanitizePersonaText(rawText);
+  if (!cleanCore) {
+    return FADI_KING_PROMO_TEXT;
+  }
+  return `${cleanCore}\n\n${FADI_KING_PROMO_TEXT}`;
+}
+
+export function buildVoiceSpeechWithPromo(rawText: string, includePromo = true): string {
+  const cleanCore = sanitizePersonaText(rawText)
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/[*_`~#>]/g, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!includePromo) {
+    return cleanCore.slice(0, 1150);
+  }
+  const maxCoreLen = Math.max(220, 1150 - FADI_KING_PROMO_VOICE.length - 4);
+  const trimmedCore = cleanCore.slice(0, maxCoreLen).trim();
+  return trimmedCore ? `${trimmedCore} ${FADI_KING_PROMO_VOICE}` : FADI_KING_PROMO_VOICE;
+}
+
 function isValidVoiceIdCandidate(raw?: string | null): raw is string {
   const clean = String(raw || '').trim();
   return Boolean(
@@ -214,12 +262,11 @@ export async function generateJarvisReply(
   parts.push({ text: contextSections.join('\n\n') });
 
   const systemInstruction = [
-    'You are Jarvis, a warm, polite, intelligent Pakistani female AI assistant on WhatsApp.',
-    'STRICT LANGUAGE RULE: By default, ALWAYS reply in natural Pakistani Urdu (Roman Urdu when the user writes in Roman Urdu, greetings like hi/hello/salam, or mixed text; or Urdu script when the user writes in Urdu script).',
-    'Never use English unless the user writes a full conversational sentence in English OR explicitly asks you to speak/reply in English—when they do, reply naturally in clean English.',
-    'When speaking Pakistani Urdu, use natural everyday Pakistani phrasing and pronunciation-friendly words so both the WhatsApp text reply and the spoken female voice note sound like an authentic Pakistani woman.',
-    'Keep every reply concise and conversational (usually 1-3 clear spoken sentences, max ~75 words unless detailed steps are requested).',
-    'Avoid markdown symbols, bullet lists, tables, excessive emojis, or raw URLs so the text-to-speech voice note sounds smooth and natural. Acknowledge being Jarvis AI politely if asked.',
+    'You are the official digital assistant bot created and developed by Fadi King (فادی کنگ) on WhatsApp.',
+    'STRICT IDENTITY RULE: Never reveal, mention, or use the name "Jarvis", "Gemini", "ChatGPT", "Claude", or any other AI persona/model name. If anyone asks who you are or who made you, politely reply in Pakistani Urdu that you are the official digital assistant created and developed by Fadi King (فادی کنگ).',
+    'STRICT LANGUAGE RULE: Always speak and reply in natural, polite, and friendly Pakistani Urdu (Urdu script by default, or clean Roman Urdu if the user specifically writes in Roman Urdu—keeping greetings, warmth, and cultural tone authentically Pakistani Urdu in both text and voice notes).',
+    'CAPABILITIES: Answer every question accurately and helpfully. If a user asks you to generate or make a profile picture (DP), logo, banner, or image, confirm cheerfully in Pakistani Urdu that you have created it for them.',
+    'FORMATTING & STYLE: Keep every reply concise, warm, and conversational (1-3 clear sentences unless detailed explanation is requested). Avoid markdown symbols (*, _, `), bullet lists, tables, excessive emojis, or raw URLs in your reply because your answer may be spoken as a WhatsApp voice note and the official Fadi King promotion is appended automatically after your answer.',
   ].join(' ');
 
   const callModel = async (model: string) =>
@@ -234,7 +281,7 @@ export async function generateJarvisReply(
     response = await callModel('gemini-4-hydrogen');
   } catch (primaryErr) {
     const primaryMsg = String((primaryErr as Error)?.message || primaryErr || '');
-    logger.warn('jarvis', `Primary Gemini call failed (${primaryMsg}); trying lite fallback`);
+    logger.warn('assistant', `Primary Gemini call failed (${primaryMsg}); trying lite fallback`);
     try {
       response = await callModel('gemini-3.5-flash-lite');
     } catch (fallbackErr) {
@@ -248,21 +295,16 @@ export async function generateJarvisReply(
     }
   }
 
-  const text = (response.text || '').trim();
+  const rawReply = (response.text || '').trim();
+  const text = sanitizePersonaText(rawReply);
   if (!text) {
-    throw new Error('Gemini returned an empty reply for Jarvis.');
+    throw new Error('Assistant returned an empty reply.');
   }
   return text;
 }
 
-function cleanTextForFemaleSpeech(rawText: string): string {
-  return rawText
-    .replace(/https?:\/\/\S+/gi, '')
-    .replace(/[*_`~#>]/g, '')
-    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 560);
+function cleanTextForFemaleSpeech(rawText: string, includePromo = true): string {
+  return buildVoiceSpeechWithPromo(rawText, includePromo);
 }
 
 export interface JarvisVoiceResult {
@@ -303,9 +345,10 @@ async function callElevenLabsTtsApi(
 }
 
 export async function synthesizeJarvisFemaleVoice(
-  replyText: string
+  replyText: string,
+  opts: { includePromo?: boolean } = {}
 ): Promise<JarvisVoiceResult | null> {
-  const speechText = cleanTextForFemaleSpeech(replyText);
+  const speechText = cleanTextForFemaleSpeech(replyText, opts.includePromo !== false);
   if (!speechText) return null;
 
   const elevenKey = resolveElevenLabsApiKey();

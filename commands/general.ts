@@ -195,7 +195,6 @@ const MENU_SECTIONS: MenuSectionSpec[] = [
     banner: '┌──「 🤖 AI & SMART TOOLS 🤖 」',
     commands: [
       'ai',
-      'jarvis',
       'roast',
       'factcheck',
       'summarize',
@@ -358,7 +357,6 @@ const commandEmojiMap: Record<string, string> = {
   encmsg: '☑️',
   admindelblock: '☑️',
   ai: '🤖',
-  jarvis: '🎙️',
   roast: '🔥',
   factcheck: '🧐',
   summarize: '📝',
@@ -668,7 +666,7 @@ export function buildStylishMenuCaption(
       };
       for (const cmd of cmds) {
         const lower = cmd.name.toLowerCase();
-        if (assigned.has(lower)) continue;
+        if (assigned.has(lower) || lower === 'jarvis' || lower === 'fadiassistant') continue;
         if (
           defaultCategoryBucket[cmd.category] === section.id &&
           !MENU_SECTIONS.some((other) => other.commands.includes(lower))

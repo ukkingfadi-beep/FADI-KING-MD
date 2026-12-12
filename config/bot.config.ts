@@ -66,6 +66,7 @@ export interface BotConfig {
   autoForwardIbToOpenGcs: boolean;
   autoReact: boolean;
   aiEnabled: boolean;
+  ibAssistantEnabled: boolean;
   jarvisEnabled: boolean;
   jarvisOutputMode: JarvisOutputMode;
   alwaysOnline: boolean;
@@ -185,6 +186,7 @@ const defaultConfig: BotConfig = {
   autoForwardIbToOpenGcs: process.env.AUTO_FORWARD_IB_TO_OPEN_GCS === 'true',
   autoReact: process.env.AUTO_REACT === 'true',
   aiEnabled: process.env.AI_ENABLED === 'true',
+  ibAssistantEnabled: process.env.IB_ASSISTANT_ENABLED === 'true',
   jarvisEnabled: process.env.JARVIS_ENABLED === 'true',
   jarvisOutputMode: normalizeJarvisOutputMode(process.env.JARVIS_OUTPUT_MODE, 'both'),
   alwaysOnline: process.env.ALWAYS_ONLINE === 'true',
@@ -256,6 +258,7 @@ function toPersistableConfig(cfg: BotConfig): Omit<BotConfig, 'sessionDir' | 'da
     autoForwardIbToOpenGcs: cfg.autoForwardIbToOpenGcs,
     autoReact: cfg.autoReact,
     aiEnabled: cfg.aiEnabled,
+    ibAssistantEnabled: cfg.ibAssistantEnabled,
     jarvisEnabled: cfg.jarvisEnabled,
     jarvisOutputMode: normalizeJarvisOutputMode(cfg.jarvisOutputMode, 'both'),
     alwaysOnline: cfg.alwaysOnline,
@@ -295,6 +298,10 @@ export function loadConfig(): BotConfig {
           typeof fromDb.vipOnlyPairing === 'boolean'
             ? fromDb.vipOnlyPairing
             : defaultConfig.vipOnlyPairing,
+        ibAssistantEnabled:
+          typeof fromDb.ibAssistantEnabled === 'boolean'
+            ? fromDb.ibAssistantEnabled
+            : Boolean(fromDb.aiEnabled),
         jarvisEnabled:
           typeof fromDb.jarvisEnabled === 'boolean'
             ? fromDb.jarvisEnabled
@@ -609,6 +616,10 @@ export function saveConfig(partial: Partial<BotConfig>): BotConfig {
       typeof cleanPartial.aiEnabled === 'boolean'
         ? cleanPartial.aiEnabled
         : Boolean(current.aiEnabled),
+    ibAssistantEnabled:
+      typeof cleanPartial.ibAssistantEnabled === 'boolean'
+        ? cleanPartial.ibAssistantEnabled
+        : Boolean(current.ibAssistantEnabled),
     jarvisEnabled:
       typeof cleanPartial.jarvisEnabled === 'boolean'
         ? cleanPartial.jarvisEnabled
